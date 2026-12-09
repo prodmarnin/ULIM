@@ -68,24 +68,54 @@ sudo ./bin/ulim deploy DE-HQ-SRV dnsmasq
 
 | Модуль | Что настраивает |
 |---|---|
-| `dnsmasq` | DNS + DHCP: LAN-интерфейс, подсеть, свободный диапазон, upstream DNS, конфликты с существующим DHCP/резолвером |
-| `bind` | DNS-сервер named: прямая и обратная (/24) зоны от реального FQDN и адреса |
-| `dhcpd` | ISC DHCP: диапазон от подсети, шлюз, DNS клиентов (из плана), конфликт с dnsmasq |
-| `nginx` | веб-сервер: свободный порт, server_name, root, `nginx -t` |
-| `httpd` | Apache: пути и служба зависят от дистрибутива, `httpd -t` |
+| **Сеть и шлюз** | |
+| `dnsmasq` | DNS + DHCP: LAN-интерфейс, подсеть, свободный диапазон, upstream DNS |
+| `bind` | DNS-сервер named: прямая и обратная (/24) зоны |
+| `dhcpd` | ISC DHCP: диапазон, шлюз, DNS клиентов |
+| `frr` | маршрутизация: интерфейсы, OSPF только по подтверждению |
+| `nat` | шлюз: `ip_forward` + masquerade (firewalld или nftables) |
+| `ufw` | межсетевой экран: порты SSH и выбранных служб |
+| `firewalld` | межсетевой экран Fedora/ALT: порты всех модулей плана |
+| **Веб и прокси** | |
+| `nginx` | веб-сервер: свободный порт, server_name, `nginx -t` |
+| `httpd` | Apache: пути/служба по дистрибутиву |
 | `squid` | прокси 3128: ACL только для локальных подсетей |
-| `frr` | маршрутизация: интерфейсы, OSPF только по подтверждению (`--set frr:enable_ospf=true`) |
-| `wireguard` | VPN: свободная подсеть и UDP-порт, ключи, серверный и клиентский конфиг |
-| `fail2ban` | защита SSH: реальный порт sshd, jail с параметрами |
-| `ufw` | межсетевой экран: порты SSH и выбранных служб, конфликт с firewalld |
-| `nat` | шлюз: `ip_forward` + masquerade (firewalld или отдельная таблица nftables) |
-| `samba` | SMB-каталог: секция в smb.conf между маркерами, остальное не трогается |
-| `nfs-server` | экспорт каталога всем обнаруженным подсетям, `exportfs -ra` |
-| `mariadb` | СУБД: bind-address по LAN-адресу, порт 3306 |
-| `chrony` | NTP: разрешение локальным сетям, существующие источники не меняются |
-| `rsyslog` | приём логов udp/tcp 514, раскладка по хостам в /var/log/remote |
-| `podman` | контейнеры: установка и проверка, предупреждение о конфликте с docker |
-| `sshd` | SSH-сервер: порт не меняется без `--set sshd:port=`, ограничения, `sshd -t` |
+| `haproxy` | балансировщик: frontend на свободном порту → локальный веб |
+| **Файлы и хранилище** | |
+| `samba` | SMB-каталог: секция в smb.conf между маркерами |
+| `samba-dc` | контроллер домена AD (provision только с паролем) |
+| `nfs-server` | экспорт каталога подсетям |
+| `nfs-client` | монтирование NFS через systemd mount unit |
+| `lvm` | PV/VG/LV по явным параметрам |
+| `raid` | RAID через mdadm по явным дискам |
+| `borg`, `restic` | установка и проверка систем бэкапа |
+| **VPN, SSH, отказоустойчивость** | |
+| `wireguard` | VPN: свободная подсеть и UDP-порт, ключи |
+| `openvpn` | VPN-сервер: свободная подсеть, PKI командами |
+| `sshd` | SSH: реальный порт, ограничения, `sshd -t` |
+| `keepalived` | VIP/VRRP на свободном адресе |
+| **Службы** | |
+| `chrony` | NTP: разрешение локальным сетям |
+| `rsyslog` | приём логов udp/tcp 514 |
+| `postfix` | SMTP: myhostname/mynetworks через postconf |
+| `mariadb` | СУБД: bind-address по LAN |
+| `postgresql` | СУБД: кластер и служба |
+| `redis` | хранилище: localhost, лимит памяти |
+| `php-fpm` | пул PHP: порт или сокет |
+| `docker` | контейнеры: daemon.json с лимитом логов |
+| `podman` | контейнеры: установка и проверка |
+| `ansible` | автоматизация: блок в ansible.cfg |
+| `tftp` | TFTP-сервер (PXE, образы) |
+| `vsftpd` | FTP-сервер: chroot, пассивный диапазон |
+| `cups` | система печати |
+| **Мониторинг** | |
+| `prometheus` | сбор метрик: цели node_exporter |
+| `node-exporter` | метрики машины |
+| `grafana` | визуализация |
+| `zabbix-agent` | агент Zabbix |
+| **Домен и защита** | |
+| `sssd` | вход в домен AD/LDAP |
+| `fail2ban` | защита SSH от перебора |
 
 Новый компонент = каталог `modules/<id>/module.py` с классом-наследником
 `BaseModule` (`modules/base.py`). Ядро и TUI при этом не меняются.

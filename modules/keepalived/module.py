@@ -1,0 +1,123 @@
+"""keepalived: плавающий IP (VIP) и VRRP для отказоустойчивости.
+
+План:
+  * VIP выбирается в LAN-подсети как свободный адрес (не занят соседями);
+  * virtual_router_id выводится из VIP (одинаковый на узлах с тем же VIP);
+  * state BACKUP + priority 100: на втором узле поставьте priority меньше;
+  * блок vrrp_instance вставляется между маркерами ULIM, остальной
+    keepalived.conf сохраняется.
+"""
+from __future__ import annotations
+
+import ipaddress
+
+from modules.base import BaseModule, CheckResult, FileChange, ModulePlan, merge_managed_block, read_text
+
+CONFIG = "/etc/keepalived/keepalived.conf"
+HEADER = "# Управляется ULIM (linux-infra-manager). Не редактировать вручную.\n"
+
+
+def choose_vip(network: ipaddress.IPv4Network, occupied: set[str]) -> ipaddress.IPv4Address | None:
+    """Свободный адрес из верхней части подсети (для VIP)."""
+    occupied_ips = set()
+    for text in occupied:
+        try:
+            occupied_ips.add(ipaddress.ip_address(text))
+        except ValueError:
+            continue
+    hosts = list(network.hosts())
+    for ip in reversed(hosts[-50:]):
+        if ip not in occupied_ips:
+            return ip
+    return None
+
+
+class KeepalivedModule(BaseModule):
+    id = "keepalived"
+    title = "Keepalived"
+    description = "Отказоустойчивость: VIP и VRRP"
+    packages = {"dnf": ["keepalived"], "apt": ["keepalived"], "default": ["keepalived"]}
+    service = "keepalived"
+    config_paths = [CONFIG]
+    provides = ["ha"]
+    ports: list[tuple[int, str]] = []
+    topology_keys = ["subnets", "ports"]
+
+    def analyze(self, view) -> ModulePlan:  # noqa: ANN001
+        plan = ModulePlan(self.id, self.title)
+        candidates = view.lan_candidates()
+        if not candidates:
+            plan.warnings.append("Нет LAN-интерфейса с IPv4: VIP некуда назначить")
+            return plan
+        iface = candidates[0]
+        v4 = [a for a in iface.ipv4() if a.scope == "global"]
+        if not v4:
+            return plan
+        network = ipaddress.ip_network(v4[0].cidr, strict=False)
+        vip = choose_vip(network, view.occupied_addresses(iface.name))
+        if vip is None:
+            plan.warnings.append("Нет свободного адреса для VIP")
+            return plan
+        plan.settings.update({
+            "interface": iface.name,
+            "vip": str(vip),
+            "prefix": network.prefixlen,
+            "router_id": int(str(vip).rsplit(".", 1)[-1]) or 1,
+            "priority": 100,
+        })
+        plan.notes.append(f"VIP: {vip}/{network.prefixlen} на {iface.name} (свободен)")
+        plan.notes.append(f"virtual_router_id {plan.settings['router_id']}: одинаковый на всех узлах с этим VIP")
+        plan.notes.append("На втором узле: state BACKUP, priority меньше 100")
+        plan.service_actions = ["enable", "restart"]
+        return plan
+
+    def render(self, plan: ModulePlan) -> list[FileChange]:
+        s = plan.settings
+        if "vip" not in s:
+            return []
+        block = f"""vrrp_instance ULIM {{
+    state BACKUP
+    interface {s['interface']}
+    virtual_router_id {s['router_id']}
+    priority {s['priority']}
+    advert_int 1
+    virtual_ipaddress {{
+        {s['vip']}/{s['prefix']}
+    }}
+}}"""
+        content = merge_managed_block(read_text(CONFIG), self.id, block)
+        return [FileChange(path=CONFIG, content=content, mode=0o600, reason="VRRP-инстанс ULIM")]
+
+    def validate_static(self, files: list[FileChange]) -> list[CheckResult]:
+        binary = self.tool("keepalived")
+        if not binary:
+            return [CheckResult("keepalived -t", None, "keepalived не установлен")]
+        conf = next((f for f in files if f.path == CONFIG), None)
+        if conf is None:
+            return []
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as fh:
+            fh.write(conf.content)
+            tmp = fh.name
+        try:
+            out = self.run([binary, "-t", "-f", tmp])
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+        if out.returncode != 0 and ("unknown option" in out.stderr.lower() or "invalid option" in out.stderr.lower()):
+            return [CheckResult("keepalived -t", None, "keepalived без поддержки -t")]
+        return [CheckResult("keepalived -t", out.returncode == 0, (out.stdout + out.stderr).strip()[-300:])]
+
+    def health(self, plan: ModulePlan | None = None) -> list[CheckResult]:
+        from core.validation_engine import ValidationEngine
+
+        validator = ValidationEngine()
+        results = [validator.service("keepalived")]
+        if plan and plan.settings.get("vip"):
+            out = self.run(["ip", "addr", "show", "dev", plan.settings["interface"]])
+            results.append(CheckResult(
+                f"VIP {plan.settings['vip']}", plan.settings["vip"] in out.stdout,
+                "назначен" if plan.settings["vip"] in out.stdout else "не назначен",
+            ))
+        return results

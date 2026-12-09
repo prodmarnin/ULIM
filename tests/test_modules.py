@@ -244,6 +244,80 @@ class NewModulesTest(unittest.TestCase):
         self.assertTrue(any("10.88.0.0/16" in w for w in plan.warnings))
 
 
+class ExtendedModulesTest(unittest.TestCase):
+    """Второе расширение каталога: сетевые службы, мониторинг, домен."""
+
+    def _view(self, **kwargs):
+        return make_view(make_snapshot(interfaces={"eth0": lan_iface("eth0", "192.168.10.10")}, **kwargs))
+
+    def test_firewalld_opens_planned_ports(self):
+        from modules.firewalld.module import FirewalldModule
+
+        view = self._view()
+        view.planned_ports = {("udp", 53): "dnsmasq", ("tcp", 80): "nginx"}
+        plan = FirewalldModule().analyze(view)
+        specs = {(p["port"], p["proto"]) for p in plan.settings["ports"]}
+        self.assertIn((53, "udp"), specs)
+        self.assertIn((80, "tcp"), specs)
+        self.assertIn((22, "tcp"), specs)  # SSH
+
+    def test_keepalived_vip_is_free(self):
+        from modules.keepalived.module import KeepalivedModule
+
+        plan = KeepalivedModule().analyze(self._view())
+        self.assertTrue(plan.settings["vip"].startswith("192.168.10."))
+        self.assertNotEqual(plan.settings["vip"], "192.168.10.10")
+
+    def test_haproxy_frontend_free(self):
+        from modules.haproxy.module import HaproxyModule
+
+        plan = HaproxyModule().analyze(self._view())
+        self.assertGreaterEqual(plan.settings["frontend_port"], 8080)
+
+    def test_postfix_mynetworks(self):
+        from modules.postfix.module import PostfixModule
+
+        plan = PostfixModule().analyze(self._view())
+        self.assertIn("192.168.10.0/24", plan.settings["mynetworks"])
+
+    def test_nfs_client_without_server_has_no_files(self):
+        from importlib import import_module
+
+        module = import_module("modules.nfs-client.module").NfsClientModule()
+        plan = module.analyze(self._view())
+        self.assertEqual(module.render(plan), [])
+
+    def test_nfs_client_unit_after_server_set(self):
+        from importlib import import_module
+
+        module = import_module("modules.nfs-client.module").NfsClientModule()
+        plan = module.analyze(self._view())
+        plan.settings["server"] = "192.168.10.1"
+        files = module.render(plan)
+        self.assertTrue(files[0].path.endswith("mnt-nfs.mount"))
+        self.assertIn("192.168.10.1:/srv/nfs/ulim", files[0].content)
+
+    def test_raid_needs_explicit_disks(self):
+        from modules.raid.module import RaidModule
+
+        module = RaidModule()
+        plan = module.analyze(self._view())
+        self.assertEqual(plan.commands, [])
+        plan.settings["disks"] = "/dev/sdb,/dev/sdc"
+        plan.settings["level"] = "1"
+        module.reconfigure(plan)
+        self.assertIn("mdadm", plan.commands[0].argv[0])
+        self.assertIn("--create", plan.commands[0].argv)
+
+    def test_prometheus_target(self):
+        from modules.prometheus.module import PrometheusModule
+
+        view = self._view()
+        view.planned_ports = {("tcp", 9100): "node-exporter"}
+        plan = PrometheusModule().analyze(view)
+        self.assertIn("127.0.0.1:9100", plan.settings["targets"])
+
+
 class DependencyTest(unittest.TestCase):
     def test_order_and_resolve(self):
         modules = {

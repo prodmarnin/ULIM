@@ -1,0 +1,69 @@
+"""Docker: контейнерный движок.
+
+План:
+  * daemon.json с ограничением логов (json-file, 10 МБ × 3), чтобы диск не забился;
+  * служба docker включается;
+  * если активен podman, будет предупреждение о конфликте сетей/iptables
+    (не блокируем: они могут сосуществовать).
+"""
+from __future__ import annotations
+
+from modules.base import BaseModule, CheckResult, FileChange, ModulePlan
+
+CONFIG = "/etc/docker/daemon.json"
+HEADER = "// Управляется ULIM (linux-infra-manager).\n"
+
+
+class DockerModule(BaseModule):
+    id = "docker"
+    title = "Docker"
+    description = "Контейнерный движок"
+    packages = {"dnf": ["moby-engine"], "apt": ["docker.io"], "default": ["docker"]}
+    service = "docker"
+    config_paths = [CONFIG]
+    provides = ["containers"]
+    topology_keys = ["ports", "services"]
+
+    def analyze(self, view) -> ModulePlan:  # noqa: ANN001
+        plan = ModulePlan(self.id, self.title)
+        if view.service_active("podman.socket") or view.service_active("podman"):
+            plan.warnings.append("podman активен: docker и podman могут конфликтовать за iptables")
+        if view.service_active("docker"):
+            plan.notes.append("Служба docker уже работает: конфигурация обновится")
+        plan.notes.append("Логи контейнеров ограничены: 10 МБ × 3 файла")
+        plan.notes.append("В ALT Linux пакет может называться docker-engine")
+        plan.service_actions = ["enable", "restart"]
+        return plan
+
+    def render(self, plan: ModulePlan) -> list[FileChange]:
+        content = """{
+  "log-driver": "json-file",
+  "log-opts": {"max-size": "10m", "max-file": "3"}
+}
+"""
+        return [FileChange(path=CONFIG, content=content, reason="ограничение логов Docker")]
+
+    def validate_static(self, files: list[FileChange]) -> list[CheckResult]:
+        results = []
+        for change in files:
+            if not change.path.endswith(".json"):
+                continue
+            import json
+
+            try:
+                json.loads(change.content)
+                results.append(CheckResult("daemon.json JSON", True, "корректный JSON"))
+            except json.JSONDecodeError as exc:
+                results.append(CheckResult("daemon.json JSON", False, str(exc)))
+        return results
+
+    def health(self, plan: ModulePlan | None = None) -> list[CheckResult]:
+        from core.validation_engine import ValidationEngine
+
+        validator = ValidationEngine()
+        results = [validator.service("docker")]
+        if self.tool("docker"):
+            out = self.run(["docker", "info", "--format", "{{.ServerVersion}}"], timeout=30)
+            results.append(CheckResult("docker info", out.returncode == 0,
+                                       (out.stdout or out.stderr).strip()[:200]))
+        return results

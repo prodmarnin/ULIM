@@ -1,0 +1,89 @@
+"""Samba DC: контроллер домена.
+
+ОПАСНО: `samba-tool domain provision` перезаписывает smb.conf и создаёт домен.
+Поэтому:
+  * конфликтует с модулем samba (обычный файловый сервер);
+  * если служба smb уже работает, это критический конфликт;
+  * provision выполняется только при явных параметрах:
+    --set samba-dc:admin_password=... (realm/domain выводятся из FQDN машины);
+  * без параметров план показывает точную команду и ничего не делает.
+
+Проверка: служба samba, порты DC (389 LDAP).
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+from core.topology import Conflict
+from modules.base import BaseModule, CheckResult, CommandAction, ModulePlan
+
+CONFIG = "/etc/samba/smb.conf"
+
+
+class SambaDcModule(BaseModule):
+    id = "samba-dc"
+    title = "Samba DC"
+    description = "Контроллер домена Active Directory"
+    packages = {"dnf": ["samba"], "apt": ["samba"], "default": ["samba"]}
+    service = "samba"
+    conflicts = ["samba"]
+    provides = ["directory"]
+    ports = [(389, "tcp"), (445, "tcp"), (88, "tcp")]
+    topology_keys = ["ports"]
+
+    def analyze(self, view) -> ModulePlan:  # noqa: ANN001
+        plan = ModulePlan(self.id, self.title)
+        hostname = view.snapshot.system.hostname
+        domain = hostname.split(".", 1)[1] if "." in hostname else "lan"
+        realm = domain.upper()
+        short = realm.split(".")[0][:15]
+        plan.settings.update({"realm": realm, "domain": short, "admin_password": ""})
+        plan.notes.append(f"Realm: {realm}, NetBIOS-домен: {short}")
+        if Path(CONFIG).is_file() and Path(CONFIG).stat().st_size > 0:
+            plan.warnings.append(f"{CONFIG} уже существует: provision его перезапишет (бэкап будет)")
+        if view.service_active("smb"):
+            plan.conflicts.append(Conflict(
+                "samba-running", "critical",
+                "Samba (smb) уже работает: сначала остановите файловый сервер или не делайте DC",
+            ))
+        plan.warnings.append(
+            "Без пароля администратора ничего не выполняется: --set samba-dc:admin_password=..."
+        )
+        plan.commands = self._commands(plan)
+        plan.notes.append("Проверка: samba-tool domain level show после применения")
+        return plan
+
+    def _commands(self, plan: ModulePlan) -> list[CommandAction]:
+        password = str(plan.settings.get("admin_password", "") or "")
+        if not password:
+            return []
+        realm = plan.settings.get("realm", "")
+        short = plan.settings.get("domain", "")
+        # пароль передаётся аргументом (ограничение samba-tool): виден в ps на время запуска
+        return [CommandAction(
+            f"provision домена {realm}",
+            ["samba-tool", "domain", "provision", f"--realm={realm}", f"--domain={short}",
+             f"--adminpass={password}", "--server-role=dc", "--use-rfc2307",
+             "--dns-backend=SAMBA_INTERNAL"],
+        )]
+
+    def reconfigure(self, plan: ModulePlan) -> list:
+        plan.commands = self._commands(plan)
+        return []
+
+    def render(self, plan: ModulePlan) -> list:
+        return []  # provision создаёт конфигурацию сам
+
+    def validate_static(self, files: list) -> list[CheckResult]:
+        return [CheckResult("provision", None, "проверка после применения: samba-tool domain level show")]
+
+    def health(self, plan: ModulePlan | None = None) -> list[CheckResult]:
+        from core.validation_engine import ValidationEngine
+
+        validator = ValidationEngine()
+        results = [validator.service("samba"), validator.tcp_port(389)]
+        if self.tool("samba-tool"):
+            out = self.run(["samba-tool", "domain", "level", "show"], timeout=20)
+            results.append(CheckResult("samba-tool domain level show", out.returncode == 0,
+                                       (out.stdout + out.stderr).strip().splitlines()[0] if (out.stdout + out.stderr) else ""))
+        return results

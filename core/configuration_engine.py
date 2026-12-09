@@ -83,6 +83,8 @@ class ConfigurationEngine:
             listen = plan.settings.get("listen_port")
             if listen:
                 planned_ports[("udp", int(listen))] = module_id
+            for proto, port in plan.settings.get("planned_ports", []):
+                planned_ports[(str(proto), int(port))] = module_id
             return ChangeSet(module=module, plan=plan, files=files, commands=plan.commands)
 
         for module_id in ordered:

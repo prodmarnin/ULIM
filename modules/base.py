@@ -25,6 +25,37 @@ from pathlib import Path
 from core.system import detect_system, run, which
 
 
+def find_free_range(
+    network,
+    reserved: set[str],
+    size: int = 100,
+):
+    """Непрерывный блок адресов с конца подсети, свободный от reserved.
+
+    Используется dnsmasq и dhcpd: диапазон не пересекается со своими
+    адресами, шлюзом и соседями из ARP. Возвращает (start, end) или None.
+    """
+    import ipaddress
+
+    hosts = list(network.hosts())
+    if not hosts:
+        return None
+    size = min(size, len(hosts))
+    reserved_ips = set()
+    for text in reserved:
+        try:
+            ip = ipaddress.ip_address(text)
+        except ValueError:
+            continue
+        if ip.version == 4 and ip in network:
+            reserved_ips.add(ip)
+    for end in range(len(hosts) - 1, size - 2, -1):
+        block = hosts[end - size + 1:end + 1]
+        if not any(ip in reserved_ips for ip in block):
+            return block[0], block[-1]
+    return None
+
+
 @dataclass
 class CheckResult:
     """Результат проверки: ok=True успех, ok=False провал, ok=None пропуск."""
@@ -107,6 +138,30 @@ class ModuleStatus:
     version: str
     config_state: str  # managed|present|absent
     package: str = ""
+
+
+def merge_managed_block(original: str, module_id: str, block: str) -> str:
+    """Вставить/заменить блок ULIM между маркерами в чужом конфиге.
+
+    Маркеры: "# BEGIN ULIM <id>" и "# END ULIM <id>". Остальное содержимое
+    файла сохраняется байт в байт.
+    """
+    begin = f"# BEGIN ULIM {module_id}"
+    end = f"# END ULIM {module_id}"
+    if begin in original and end in original:
+        pre = original.split(begin, 1)[0]
+        post = original.split(end, 1)[1]
+        return pre + begin + "\n" + block.rstrip() + "\n" + end + post
+    sep = "" if (not original or original.endswith("\n")) else "\n"
+    return original + sep + begin + "\n" + block.rstrip() + "\n" + end + "\n"
+
+
+def read_text(path: str) -> str:
+    """Содержимое файла или пустая строка (для анализа чужих конфигов)."""
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
 
 
 class BaseModule:

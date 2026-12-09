@@ -154,6 +154,96 @@ class UfwPlanTest(unittest.TestCase):
         self.assertTrue(any("enable" in c for c in flat))
 
 
+class NewModulesTest(unittest.TestCase):
+    """Модули, добавленные расширением каталога."""
+
+    def _view(self, **kwargs):
+        return make_view(make_snapshot(interfaces={"eth0": lan_iface("eth0", "192.168.10.10")}, **kwargs))
+
+    def test_bind_zone_and_reverse(self):
+        import ipaddress
+
+        from modules.bind.module import BindModule, reverse_zone, zone_from_soa
+
+        self.assertEqual(reverse_zone(ipaddress.ip_network("192.168.10.0/24")), "10.168.192.in-addr.arpa")
+        self.assertIsNone(reverse_zone(ipaddress.ip_network("10.0.0.0/16")))
+        module = BindModule()
+        plan = module.analyze(self._view())
+        files = module.render(plan)
+        zone = next(f for f in files if f.path.endswith("ulim.zone.db"))
+        self.assertIn("192.168.10.10", zone.content)
+        self.assertEqual(zone_from_soa(zone.content), "lan")
+
+    def test_dhcpd_range_and_gateway(self):
+        from modules.dhcpd.module import DhcpdModule
+
+        plan = DhcpdModule().analyze(self._view())
+        self.assertTrue(plan.settings["range_start"].startswith("192.168.10."))
+        self.assertEqual(plan.settings["gateway"], "192.168.10.10")
+        self.assertEqual(plan.settings["netmask"], "255.255.255.0")
+
+    def test_httpd_port_conflict(self):
+        from modules.httpd.module import HttpdModule
+
+        snapshot = make_snapshot(
+            interfaces={"eth0": lan_iface("eth0")},
+            listeners=[Listener("tcp", "0.0.0.0", 80, "nginx")],
+        )
+        plan = HttpdModule().analyze(make_view(snapshot))
+        self.assertTrue(any(c.severity == "critical" for c in plan.conflicts))
+
+    def test_nat_uses_firewalld_when_active(self):
+        from modules.nat.module import NatModule
+
+        snapshot = make_snapshot(
+            interfaces={"eth0": lan_iface("eth0")},
+            routes=[default_route()],
+            services={"firewalld.service": NetService("firewalld.service", True, "running", "firewalld")},
+        )
+        plan = NatModule().analyze(make_view(snapshot))
+        flat = [" ".join(c.argv) for c in plan.commands]
+        self.assertTrue(any("--add-masquerade" in c for c in flat))
+        files = NatModule().render(plan)
+        self.assertTrue(any(f.path.endswith("99-ulim-forward.conf") for f in files))
+
+    def test_sshd_uses_real_port(self):
+        from modules.sshd.module import SshdModule
+
+        snapshot = make_snapshot(
+            interfaces={"eth0": lan_iface("eth0")},
+            listeners=[Listener("tcp", "0.0.0.0", 2026, "sshd")],
+        )
+        module = SshdModule()
+        plan = module.analyze(make_view(snapshot))
+        self.assertEqual(plan.settings["port"], 2026)
+        self.assertIn("Port 2026", module.render(plan)[0].content)
+
+    def test_merge_block_preserves_original(self):
+        from modules.base import merge_managed_block
+
+        original = "[global]\n   workgroup = TEST\n"
+        merged = merge_managed_block(original, "samba", "[ulim]\n   path = /x\n")
+        self.assertIn("workgroup = TEST", merged)
+        self.assertIn("# BEGIN ULIM samba", merged)
+        merged2 = merge_managed_block(merged, "samba", "[ulim]\n   path = /y\n")
+        self.assertEqual(merged2.count("# BEGIN ULIM samba"), 1)
+        self.assertIn("/y", merged2)
+        self.assertNotIn("/x", merged2)
+
+    def test_mariadb_binds_lan_address(self):
+        from modules.mariadb.module import MariadbModule
+
+        plan = MariadbModule().analyze(self._view())
+        self.assertEqual(plan.settings["bind_address"], "192.168.10.10")
+
+    def test_podman_warns_on_subnet_overlap(self):
+        from modules.podman.module import PodmanModule
+
+        snapshot = make_snapshot(interfaces={"eth0": lan_iface("eth0", "10.88.5.10")})
+        plan = PodmanModule().analyze(make_view(snapshot))
+        self.assertTrue(any("10.88.0.0/16" in w for w in plan.warnings))
+
+
 class DependencyTest(unittest.TestCase):
     def test_order_and_resolve(self):
         modules = {

@@ -14,35 +14,10 @@ import ipaddress
 from pathlib import Path
 
 from core.topology import Conflict
-from modules.base import BaseModule, CheckResult, FileChange, ModulePlan
+from modules.base import BaseModule, CheckResult, FileChange, ModulePlan, find_free_range
 
 CONFIG = "/etc/dnsmasq.d/ulim-dnsmasq.conf"
 HEADER = "# Управляется ULIM (linux-infra-manager). Не редактировать вручную.\n"
-
-
-def find_free_range(
-    network: ipaddress.IPv4Network,
-    reserved: set[str],
-    size: int = 100,
-) -> tuple[ipaddress.IPv4Address, ipaddress.IPv4Address] | None:
-    """Непрерывный блок адресов с конца подсети, свободный от reserved."""
-    hosts = list(network.hosts())
-    if not hosts:
-        return None
-    size = min(size, len(hosts))
-    reserved_ips = set()
-    for text in reserved:
-        try:
-            ip = ipaddress.ip_address(text)
-        except ValueError:
-            continue
-        if ip.version == 4 and ip in network:
-            reserved_ips.add(ip)
-    for end in range(len(hosts) - 1, size - 2, -1):
-        block = hosts[end - size + 1:end + 1]
-        if not any(ip in reserved_ips for ip in block):
-            return block[0], block[-1]
-    return None
 
 
 class DnsmasqModule(BaseModule):

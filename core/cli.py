@@ -1,0 +1,400 @@
+"""Командная строка ULIM.
+
+Режимы:
+    ulim                      полноэкранный TUI (curses)
+    ulim discover [--json]    обнаруженное окружение
+    ulim topology [--json]    модель топологии и конфликты
+    ulim modules              модули и их состояние
+    ulim plan ID [ID...]      план изменений без применения
+    ulim apply ID [ID...]     применение (спрашивает подтверждение)
+    ulim verify ID            проверка работоспособности после настройки
+    ulim services             службы модулей
+    ulim logs [-n N]          последний лог
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+from core import __version__
+from core.backup import BackupManager
+from core.configuration_engine import ChangeSet, ConfigurationEngine
+from core.context import load_context
+from core.deployment_engine import DeploymentEngine
+from core.logger import setup_logging, tail_log
+from core.module_manager import ModuleManager
+from core.network_discovery import Snapshot
+from core.state import StateStore
+from core.topology import Topology
+from core.validation_engine import ValidationEngine
+
+
+# ------------------------------------------------------------------ вывод
+def _print_snapshot(snapshot: Snapshot) -> None:
+    system = snapshot.system
+    print(f"Система:      {system.label} ({system.arch}, ядро {system.kernel})")
+    print(f"Хост:         {system.hostname}")
+    print(f"Пакеты:       {system.package_manager or 'неизвестно'}")
+    print(f"Снято:        {snapshot.captured_at}")
+    print()
+    print("Интерфейсы:")
+    for iface in snapshot.interfaces.values():
+        state = f"{iface.kind}, {iface.state}"
+        if iface.speed:
+            state += f", {iface.speed}"
+        print(f"  {iface.name:16} {state}")
+        if iface.mac:
+            print(f"  {'':16} MAC {iface.mac}")
+        for ip in iface.ips:
+            extra = []
+            if ip.dynamic:
+                extra.append("DHCP/SLAAC")
+            if ip.scope != "global":
+                extra.append(ip.scope)
+            suffix = f"  [{', '.join(extra)}]" if extra else ""
+            print(f"  {'':16} {ip.cidr}{suffix}")
+        if iface.master:
+            print(f"  {'':16} master: {iface.master}")
+    print()
+    print(f"Шлюзы:        {', '.join(snapshot.gateways()) or 'нет'}")
+    print(f"DNS:          {', '.join(snapshot.dns_servers) or 'нет'} ({snapshot.dns_source})")
+    print("Маршруты:")
+    for route in snapshot.default_routes():
+        print(f"  default via {route.gateway} dev {route.dev} ({route.protocol or '?'})")
+    print("Слушающие порты:")
+    for listener in snapshot.listeners:
+        proc = f" {listener.process}" if listener.process else ""
+        print(f"  {listener.proto}/{listener.port:<6} {listener.address}{proc}")
+    if snapshot.warnings:
+        print()
+        for warning in snapshot.warnings:
+            print(f"! {warning}")
+
+
+def _print_topology(topology: Topology) -> None:
+    print(f"Топология на {topology.generated_at}, отпечаток {topology.fingerprint[:16]}…")
+    print()
+    kinds = [
+        ("interface", "Интерфейсы"),
+        ("address", "Адреса"),
+        ("subnet", "Подсети"),
+        ("gateway", "Шлюзы"),
+        ("route", "Маршруты"),
+        ("dns", "DNS"),
+        ("vlan", "VLAN"),
+        ("bridge", "Мосты"),
+        ("vpn", "VPN"),
+        ("service", "Службы"),
+        ("listener", "Слушатели"),
+    ]
+    for kind, title in kinds:
+        nodes = topology.by_kind(kind)
+        if not nodes:
+            continue
+        print(f"{title}:")
+        for node in nodes:
+            mark = "?" if node.confidence == "assumed" else " "
+            print(f" {mark} {node.label}  [{node.source}]")
+        print()
+    if topology.conflicts:
+        print("Конфликты и риски:")
+        for conflict in topology.conflicts:
+            print(f"  [{conflict.severity}] {conflict.kind}: {conflict.message}")
+    else:
+        print("Конфликтов не обнаружено.")
+
+
+def _print_changeset(cs: ChangeSet, show_diff: bool = True) -> None:
+    print(cs.summary())
+    if show_diff and cs.files:
+        for change in cs.files:
+            diff = change.diff()
+            if diff:
+                print()
+                print(diff.rstrip())
+
+
+def _changeset_json(cs: ChangeSet) -> dict:
+    return {
+        "module": cs.module_id,
+        "title": cs.module.title,
+        "settings": cs.plan.settings,
+        "notes": cs.plan.notes,
+        "warnings": cs.plan.warnings,
+        "assumptions": cs.plan.assumptions,
+        "conflicts": [c.to_dict() for c in cs.plan.conflicts],
+        "files": [{"path": f.path, "mode": oct(f.mode), "reason": f.reason} for f in cs.files],
+        "commands": [c.description for c in cs.commands],
+        "service": cs.module.service,
+        "topology_fingerprint": cs.plan.topology_fingerprint,
+    }
+
+
+def _get_module(modules: ModuleManager, module_id: str):
+    module = modules.get(module_id)
+    if module is None:
+        raise SystemExit(f"модуль {module_id!r} не найден (см. ulim modules)")
+    return module
+
+
+def _coerce(value: str):
+    low = value.lower()
+    if low in ("true", "yes", "on", "1"):
+        return True
+    if low in ("false", "no", "off", "0"):
+        return False
+    try:
+        return int(value)
+    except ValueError:
+        return value
+
+
+def _apply_settings(changesets: list[ChangeSet], pairs: list[str] | None) -> None:
+    """--set module:key=value: правка плана и его пересборка."""
+    for pair in pairs or []:
+        module_id, _, kv = pair.partition(":")
+        key, _, value = kv.partition("=")
+        if not module_id or not key:
+            raise SystemExit(f"неверный --set: {pair} (нужно module:key=value)")
+        found = False
+        for cs in changesets:
+            if cs.module_id != module_id:
+                continue
+            found = True
+            cs.plan.settings[key] = _coerce(value)
+            cs.files = cs.module.reconfigure(cs.plan)
+            cs.commands = cs.plan.commands
+        if not found:
+            raise SystemExit(f"--set: модуль {module_id!r} не выбран")
+
+
+# ------------------------------------------------------------------ команды
+def cmd_discover(args) -> int:
+    snapshot, _topology, _modules, _view = load_context()
+    if args.json:
+        data = {
+            "system": snapshot.system.__dict__,
+            "interfaces": {
+                name: {
+                    "kind": iface.kind, "state": iface.state, "mac": iface.mac,
+                    "ips": [a.cidr for a in iface.ips], "dhcp": iface.dhcp,
+                    "master": iface.master, "vlan_id": iface.vlan_id,
+                }
+                for name, iface in snapshot.interfaces.items()
+            },
+            "routes": [r.__dict__ for r in snapshot.routes],
+            "dns": snapshot.dns_servers,
+            "dns_source": snapshot.dns_source,
+            "listeners": [l.__dict__ for l in snapshot.listeners],
+            "services": {k: v.__dict__ for k, v in snapshot.services.items()},
+            "warnings": snapshot.warnings,
+            "captured_at": snapshot.captured_at,
+        }
+        print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
+    else:
+        _print_snapshot(snapshot)
+    return 0
+
+
+def cmd_topology(args) -> int:
+    _snapshot, topology, _modules, _view = load_context()
+    if args.json:
+        print(json.dumps(topology.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        _print_topology(topology)
+    return 0
+
+
+def cmd_modules(args) -> int:
+    _snapshot, _topology, modules, _view = load_context()
+    print(f"{'ID':16} {'УСТАНОВЛЕН':12} {'СЛУЖБА':14} {'ВЕРСИЯ':12} {'КОНФИГ':10} ОПИСАНИЕ")
+    for module in modules.all():
+        status = module.status()
+        print(
+            f"{module.id:16} {('да' if status.installed else 'нет'):12} "
+            f"{status.service:14} {(status.version or '-'):12} {status.config_state:10} {module.title}"
+        )
+    for error in modules.errors:
+        print(f"! модуль не загружен: {error}")
+    return 0
+
+
+def _build(args) -> list[ChangeSet]:
+    _snapshot, _topology, modules, view = load_context()
+    engine = ConfigurationEngine(modules, view)
+    changesets = engine.build(args.modules)
+    _apply_settings(changesets, getattr(args, "set", None))
+    return changesets
+
+
+def cmd_plan(args) -> int:
+    changesets = _build(args)
+    if args.json:
+        print(json.dumps([_changeset_json(cs) for cs in changesets], ensure_ascii=False, indent=2))
+        return 0
+    for cs in changesets:
+        _print_changeset(cs, show_diff=not args.no_diff)
+        print()
+        if cs.plan.has_blockers():
+            print("! План содержит критические конфликты: применение будет отменено.\n")
+    return 0
+
+
+def _cli_confirm(text: str, yes: bool) -> bool:
+    if yes:
+        return True
+    print()
+    print(text)
+    print()
+    if not sys.stdin.isatty():
+        print("Нет терминала для подтверждения: используйте --yes")
+        return False
+    answer = input("Применить эти изменения? [y/N] ").strip().lower()
+    return answer in ("y", "yes", "д", "да")
+
+
+def cmd_apply(args) -> int:
+    changesets = _build(args)
+    if any(cs.plan.has_blockers() for cs in changesets):
+        for cs in changesets:
+            if cs.plan.has_blockers():
+                print(f"[x] {cs.module_id}: критические конфликты")
+                for conflict in cs.plan.conflicts:
+                    if conflict.severity == "critical":
+                        print(f"    {conflict.message}")
+        return 1
+    if not args.dry_run:
+        for cs in changesets:
+            _print_changeset(cs, show_diff=False)
+    backup = BackupManager()
+    engine = DeploymentEngine(
+        backup,
+        ValidationEngine(),
+        StateStore().load(),
+        dry_run=args.dry_run,
+    )
+    result = engine.apply(changesets, confirm=lambda text: _cli_confirm(text, args.yes))
+    print()
+    for step in result.steps:
+        mark = "ok " if step.ok else "FAIL"
+        print(f"[{mark}] {step.module_id:12} {step.action:9} {step.target}  {step.detail[:160]}")
+    for message in result.messages:
+        print(f"  {message}")
+    if result.backup_dir:
+        print(f"  бэкап: {result.backup_dir}")
+    if result.rolled_back:
+        print("  ВНИМАНИЕ: изменения откачены.")
+    print(f"\nИтог: {'OK' if result.ok else 'FAIL'}")
+    return 0 if result.ok else 1
+
+
+def cmd_verify(args) -> int:
+    _snapshot, _topology, modules, _view = load_context()
+    module = _get_module(modules, args.module)
+    checks = ValidationEngine().module_health(module)
+    if not checks:
+        print(f"{module.id}: нет проверок работоспособности")
+        return 0
+    bad = 0
+    for check in checks:
+        mark = {"ok": "ok  ", "fail": "FAIL", "skip": "skip"}[check.status]
+        if check.status == "fail":
+            bad += 1
+        print(f"[{mark}] {check.name}  {check.detail}")
+    return 0 if bad == 0 else 1
+
+
+def cmd_services(args) -> int:
+    _snapshot, _topology, modules, _view = load_context()
+    for module in modules.all():
+        status = module.status()
+        unit = module.service or "-"
+        print(f"{module.id:16} {unit:20} {status.service:14} installed={'да' if status.installed else 'нет'}")
+    return 0
+
+
+def cmd_logs(args) -> int:
+    from pathlib import Path
+
+    log_dir = Path(__import__("os").environ.get("ULIM_LOG_DIR", "/var/log/ulim"))
+    files = sorted(log_dir.glob("*.log")) if log_dir.is_dir() else []
+    if not files:
+        print(f"логов нет в {log_dir} (запускали ли ulim с правами?)")
+        return 1
+    for line in tail_log(files[-1], args.lines):
+        print(line)
+    return 0
+
+
+# ------------------------------------------------------------------ разбор
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="ulim",
+        description="ULIM — Universal Linux Infrastructure Manager",
+    )
+    parser.add_argument("--version", action="version", version=f"ulim {__version__}")
+    parser.add_argument("-v", "--verbose", action="store_true", help="подробный лог")
+    sub = parser.add_subparsers(dest="command")
+
+    p = sub.add_parser("discover", help="обнаруженное окружение")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_discover)
+
+    p = sub.add_parser("topology", help="модель топологии и конфликты")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_topology)
+
+    p = sub.add_parser("modules", help="модули и их состояние")
+    p.set_defaults(func=cmd_modules)
+
+    p = sub.add_parser("plan", help="план изменений без применения")
+    p.add_argument("modules", nargs="+", metavar="ID")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--no-diff", action="store_true")
+    p.add_argument("--set", action="append", metavar="MODULE:KEY=VALUE")
+    p.set_defaults(func=cmd_plan)
+
+    p = sub.add_parser("apply", help="применить изменения")
+    p.add_argument("modules", nargs="+", metavar="ID")
+    p.add_argument("-y", "--yes", action="store_true", help="без подтверждения")
+    p.add_argument("--dry-run", action="store_true", help="только показать")
+    p.add_argument("--set", action="append", metavar="MODULE:KEY=VALUE")
+    p.set_defaults(func=cmd_apply)
+
+    p = sub.add_parser("verify", help="проверить работоспособность модуля")
+    p.add_argument("module", metavar="ID")
+    p.set_defaults(func=cmd_verify)
+
+    p = sub.add_parser("services", help="службы модулей")
+    p.set_defaults(func=cmd_services)
+
+    p = sub.add_parser("logs", help="последний лог")
+    p.add_argument("-n", "--lines", type=int, default=30)
+    p.set_defaults(func=cmd_logs)
+
+    p = sub.add_parser("tui", help="полноэкранный интерфейс")
+    p.set_defaults(func=cmd_tui)
+    return parser
+
+
+def cmd_tui(args) -> int:
+    from ui.app import run_app
+
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("TUI требует терминал. Используйте подкоманды (ulim --help).")
+        return 1
+    return run_app()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    setup_logging(verbose=getattr(args, "verbose", False))
+    if not getattr(args, "command", None):
+        return cmd_tui(args)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

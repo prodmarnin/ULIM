@@ -3,46 +3,61 @@ from __future__ import annotations
 
 from core.network_discovery import Snapshot
 from core.topology import Topology
-from ui.widgets import pager
+from ui.widgets import Line, pager
 
 
-def dashboard_lines(snapshot: Snapshot, topology: Topology, modules: list) -> list[str]:
+def _section(title: str) -> Line:
+    return (f"▌ {title}", "accent")
+
+
+def _kv(key: str, value: str, style: str = "") -> Line:
+    return (f"  {key:<12}{value}", style)
+
+
+def dashboard_lines(snapshot: Snapshot, topology: Topology, modules: list) -> list[Line]:
     system = snapshot.system
-    lines = [
-        f"Система:  {system.label} ({system.arch})",
-        f"Хост:     {system.hostname}",
-        f"Ядро:     {system.kernel}",
-        f"Пакеты:   {system.package_manager or 'неизвестно'}",
-        f"Снято:    {snapshot.captured_at}",
+    lines: list[Line] = [
+        _section("Система"),
+        _kv("ОС", f"{system.label} ({system.arch})", "title"),
+        _kv("Хост", system.hostname),
+        _kv("Ядро", system.kernel),
+        _kv("Пакеты", system.package_manager or "неизвестно"),
+        _kv("Снято", snapshot.captured_at, "dim"),
         "",
-        "Интерфейсы:",
+        _section("Интерфейсы"),
     ]
     for iface in snapshot.interfaces.values():
         ips = ", ".join(a.cidr for a in iface.ips) or "без адреса"
         dhcp = " (DHCP)" if iface.dhcp else ""
         speed = f", {iface.speed}" if iface.speed else ""
-        lines.append(f"  {iface.name:14} {iface.kind:10} {iface.state:8}{speed}  {ips}{dhcp}")
+        style = "ok" if iface.up else "dim"
+        lines.append((f"  {iface.name:14} {iface.kind:10} {iface.state:8}{speed}", style))
+        lines.append((f"  {'':14} {ips}{dhcp}", "warn" if iface.dhcp else "dim"))
     lines += [
         "",
-        f"Шлюзы:  {', '.join(snapshot.gateways()) or 'нет'}",
-        f"DNS:    {', '.join(snapshot.dns_servers) or 'нет'} ({snapshot.dns_source})",
+        _section("Маршрутизация"),
+        ("  Шлюзы  " + (", ".join(snapshot.gateways()) or "нет"), "title"),
+        ("  DNS    " + (", ".join(snapshot.dns_servers) or "нет") + f"  ({snapshot.dns_source})", "title"),
         "",
-        "Топология:",
-        f"  объектов: {len(topology.nodes)}, отпечаток {topology.fingerprint[:16]}…",
+        _section("Топология"),
+        (f"  объектов: {len(topology.nodes)}   отпечаток: {topology.fingerprint[:16]}…", "dim"),
     ]
     if topology.conflicts:
-        lines.append("  конфликты:")
         for conflict in topology.conflicts:
-            lines.append(f"    [{conflict.severity}] {conflict.message}")
+            style = {"critical": "err", "warning": "warn"}.get(conflict.severity, "dim")
+            lines.append((f"  ⚠ {conflict.message}", style))
     else:
-        lines.append("  конфликтов не обнаружено")
-    lines += ["", "Модули:"]
+        lines.append(("  ✓ конфликтов не обнаружено", "ok"))
+    lines += ["", _section("Модули")]
     for module in modules:
         status = module.status()
         installed = "установлен" if status.installed else "нет"
-        lines.append(
-            f"  {module.id:14} {installed:12} служба: {status.service:12} конфиг: {status.config_state}"
-        )
+        style = "ok" if status.installed else "dim"
+        service_style = {
+            "active": "ok", "failed": "err", "inactive": "warn",
+        }.get(status.service, "dim")
+        lines.append((f"  {module.id:14} {installed:12} конфиг: {status.config_state}", style))
+        lines.append((f"  {'':14} служба: {status.service}", service_style))
     return lines
 
 

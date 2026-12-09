@@ -3,20 +3,31 @@ from __future__ import annotations
 
 import curses
 
-from ui.widgets import draw_footer, draw_frame, safe_addstr
+from ui.widgets import attr, draw_footer, draw_frame, safe_addstr
 
-HEADER = (
-    f"{'':2} {'ID':15} {'НАЗВАНИЕ':30} {'ПАКЕТ':4} {'СЛУЖБА':12} {'ВЕРСИЯ':10} КОНФИГ"
-)
+HEADER_ID = 5
+HEADER = f"{'ID':15} {'НАЗВАНИЕ':29} {'ПАКЕТ':4} {'СЛУЖБА':12} {'ВЕРСИЯ':10} КОНФИГ"
 
 
-def module_row(module) -> str:
+def _service_style(service: str) -> str:
+    return {"active": "ok", "failed": "err", "inactive": "warn"}.get(service, "dim")
+
+
+def _config_style(state: str) -> str:
+    return {"managed": "ok", "present": "warn"}.get(state, "dim")
+
+
+def _row_segments(module, marked: bool) -> list[tuple[str, str]]:
     status = module.status()
-    return (
-        f"{module.id:15} {module.title[:29]:30} "
-        f"{('да' if status.installed else 'нет'):4} {status.service:12} "
-        f"{(status.version or '-')[:9]:10} {status.config_state}"
-    )
+    return [
+        ("[x] " if marked else "[ ] ", "mark" if marked else "dim"),
+        (f"{module.id:15} ", "accent"),
+        (f"{module.title[:28]:29} ", ""),
+        (f"{('да' if status.installed else 'нет'):4} ", "ok" if status.installed else "dim"),
+        (f"{status.service:12} ", _service_style(status.service)),
+        (f"{(status.version or '-')[:9]:10} ", "dim"),
+        (status.config_state, _config_style(status.config_state)),
+    ]
 
 
 def draw_module_menu(win, modules: list, title: str = "Управление компонентами") -> list[str] | None:
@@ -26,8 +37,8 @@ def draw_module_menu(win, modules: list, title: str = "Управление ко
     index = 0
     marked: set[str] = set()
     while True:
-        height, width = draw_frame(win, title)
-        safe_addstr(win, 1, 2, HEADER, curses.A_BOLD)
+        height, _width = draw_frame(win, title)
+        safe_addstr(win, 1, 2, f"     {HEADER}", attr("accent", curses.A_BOLD))
         body = height - 4
         offset = max(0, index - body + 1) if index >= body else 0
         for row in range(body):
@@ -35,13 +46,22 @@ def draw_module_menu(win, modules: list, title: str = "Управление ко
             if i >= len(modules):
                 break
             module = modules[i]
-            mark = "[x]" if module.id in marked else "[ ]"
-            attr = curses.A_REVERSE if i == index else 0
-            safe_addstr(win, 2 + row, 2, f"{mark} {module_row(module)}", attr)
+            y = 2 + row
+            if i == index:
+                plain = (
+                    f"{'[x]' if module.id in marked else '[ ]'} {module.id:15} "
+                    f"{module.title[:28]:29}"
+                )
+                safe_addstr(win, y, 2, plain + " " * 40, attr("sel", curses.A_BOLD))
+            else:
+                x = 2
+                for text, style in _row_segments(module, module.id in marked):
+                    safe_addstr(win, y, x, text, attr(style))
+                    x += len(text)
         safe_addstr(
             win, height - 3, 2,
-            f"Отмечено: {len(marked)} из {len(modules)}",
-            curses.A_DIM,
+            f" Отмечено: {len(marked)} из {len(modules)}",
+            attr("mark", curses.A_BOLD),
         )
         draw_footer(
             win,

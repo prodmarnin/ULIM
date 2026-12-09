@@ -5,20 +5,50 @@ import curses
 
 from core.configuration_engine import ChangeSet
 from core.deployment_engine import DeploymentResult
-from ui.widgets import draw_footer, draw_frame, pager, safe_addstr
+from modules.base import FileChange
+from ui.widgets import Line, attr, draw_footer, draw_frame, pager, put_line
 
 
-def configure_lines(changesets: list[ChangeSet]) -> list[str]:
-    lines: list[str] = []
+def _diff_lines(change: FileChange) -> list[Line]:
+    lines: list[Line] = []
+    for line in change.diff().splitlines():
+        if line.startswith(("+++", "---")):
+            style = "dim"
+        elif line.startswith("@@"):
+            style = "accent"
+        elif line.startswith("+"):
+            style = "ok"
+        elif line.startswith("-"):
+            style = "err"
+        else:
+            style = ""
+        lines.append((line, style))
+    return lines
+
+
+def changeset_lines(cs: ChangeSet) -> list[Line]:
+    lines: list[Line] = [(f"▌ {cs.module.title} ({cs.module_id})", "title")]
+    lines += [(f"  • {note}", "dim") for note in cs.plan.notes]
+    lines += [(f"  ~ допущение: {item}", "mark") for item in cs.plan.assumptions]
+    lines += [(f"  ! {item}", "warn") for item in cs.plan.warnings]
+    for conflict in cs.plan.conflicts:
+        lines.append((f"  ✗ [{conflict.severity}] {conflict.message}",
+                      "err" if conflict.severity == "critical" else "warn"))
+    if cs.module.service:
+        lines.append((f"  служба: {cs.module.service} (enable + restart)", "accent"))
+    for command in cs.commands:
+        lines.append((f"  $ {command.description}", "dim"))
+    for change in cs.files:
+        lines.append((f"  файл: {change.path}", "accent"))
+        lines.extend(_diff_lines(change))
+    lines.append("")
+    return lines
+
+
+def configure_lines(changesets: list[ChangeSet]) -> list[Line]:
+    lines: list[Line] = []
     for cs in changesets:
-        lines.append(cs.summary())
-        for change in cs.files:
-            diff = change.diff()
-            if diff:
-                lines.extend(diff.rstrip().splitlines())
-        for conflict in cs.plan.conflicts:
-            lines.append(f"  ! [{conflict.severity}] {conflict.message}")
-        lines.append("")
+        lines.extend(changeset_lines(cs))
     return lines
 
 
@@ -32,7 +62,9 @@ def draw_configure(win, changesets: list[ChangeSet], dry_run: bool) -> bool:
         body = height - 3
         for i in range(body):
             index = offset + i
-            safe_addstr(win, 1 + i, 2, lines[index] if index < len(lines) else "")
+            if index >= len(lines):
+                break
+            put_line(win, 1 + i, 2, lines[index])
         draw_footer(win, "↑/↓ прокрутка   y применить   n отмена")
         win.refresh()
         key = win.getch()
@@ -50,18 +82,20 @@ def draw_configure(win, changesets: list[ChangeSet], dry_run: bool) -> bool:
             return False
 
 
-def deployment_lines(result: DeploymentResult) -> list[str]:
-    lines = []
+def deployment_lines(result: DeploymentResult) -> list[Line]:
+    lines: list[Line] = []
     for step in result.steps:
-        mark = "ok  " if step.ok else "FAIL"
-        lines.append(f"[{mark}] {step.module_id:12} {step.action:9} {step.target}  {step.detail[:120]}")
-    lines += result.messages
+        if step.ok:
+            lines.append((f"[ok  ] {step.module_id:12} {step.action:9} {step.target}  {step.detail[:120]}", "ok"))
+        else:
+            lines.append((f"[FAIL] {step.module_id:12} {step.action:9} {step.target}  {step.detail[:120]}", "err"))
+    lines += [(f"  {message}", "warn") for message in result.messages]
     if result.rolled_back:
-        lines.append("ВНИМАНИЕ: изменения откачены (см. шаг rollback).")
+        lines.append(("ВНИМАНИЕ: изменения откачены (см. шаг rollback).", "err"))
     if result.backup_dir:
-        lines.append(f"Бэкап: {result.backup_dir}")
+        lines.append((f"Бэкап: {result.backup_dir}", "dim"))
     lines.append("")
-    lines.append("Итог: " + ("OK" if result.ok else "FAIL"))
+    lines.append(("Итог: OK" if result.ok else "Итог: FAIL", "ok" if result.ok else "err"))
     return lines
 
 

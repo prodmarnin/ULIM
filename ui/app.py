@@ -5,6 +5,7 @@
 
 Все данные берутся из реального обнаружения; действия, меняющие систему,
 выполняются только после подтверждения и с бэкапом (DeploymentEngine).
+Оформление: цветовая тема в ui/widgets.py (256 цветов, если терминал умеет).
 """
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ import curses
 import os
 from pathlib import Path
 
+from core import __version__
 from core.backup import BackupManager
 from core.configuration_engine import ConfigurationEngine
 from core.context import load_context
@@ -24,18 +26,28 @@ from ui.configuration_view import draw_configure, draw_deployment_result
 from ui.dashboard import draw_dashboard
 from ui.module_menu import draw_module_menu
 from ui.topology_view import draw_topology
-from ui.widgets import ask, draw_footer, draw_frame, message, pager, safe_addstr
+from ui.widgets import (
+    attr,
+    banner,
+    draw_footer,
+    draw_frame,
+    init_theme,
+    message,
+    ask,
+    pager,
+    safe_addstr,
+)
 
 MENU_ITEMS = [
-    "Обзор системы",
-    "Сетевая топология",
-    "Управление компонентами",
-    "Установка компонентов",
-    "Автоматическая настройка",
-    "Управление службами",
-    "Проверка инфраструктуры",
-    "Логи и диагностика",
-    "Настройки системы",
+    ("▣", "Обзор системы"),
+    ("◈", "Сетевая топология"),
+    ("⚙", "Управление компонентами"),
+    ("⇩", "Установка компонентов"),
+    ("✦", "Автоматическая настройка"),
+    ("⚑", "Управление службами"),
+    ("✓", "Проверка инфраструктуры"),
+    ("≣", "Логи и диагностика"),
+    ("☰", "Настройки системы"),
 ]
 
 
@@ -60,10 +72,20 @@ class App:
     def choose(self, title: str, items: list[str], hint: str = "↑/↓ Enter q выход") -> int:
         index = 0
         while True:
-            draw_frame(self.win, title)
+            height, width = draw_frame(self.win, title)
+            top = 2
+            if height >= 22:
+                used = banner(self.win, 2, 4, width)
+                if used:
+                    top = 2 + used + 1
             for i, item in enumerate(items):
-                attr = curses.A_REVERSE if i == index else 0
-                safe_addstr(self.win, 2 + i, 4, item, attr)
+                y = top + i
+                if y >= height - 3:
+                    break
+                if i == index:
+                    safe_addstr(self.win, y, 4, f" ▸ {item} ", attr("sel", curses.A_BOLD))
+                else:
+                    safe_addstr(self.win, y, 4, f"   {item}")
             draw_footer(self.win, hint)
             self.win.refresh()
             key = self.win.getch()
@@ -79,9 +101,9 @@ class App:
     # -- главный цикл ------------------------------------------------
     def run(self) -> int:
         while True:
-            items = [f"{i + 1}. {title}" for i, title in enumerate(MENU_ITEMS)]
+            items = [f"{icon}  {title}" for icon, title in MENU_ITEMS]
             choice = self.choose(
-                f"ULIM — Universal Linux Infrastructure Manager   (dry-run: {'да' if self.dry_run else 'НЕТ'})",
+                f"ULIM {__version__}   dry-run: {'да' if self.dry_run else 'НЕТ'}",
                 items,
                 "↑/↓ Enter выбор   q выход",
             )
@@ -99,7 +121,7 @@ class App:
         elif choice == 1:
             draw_topology(self.win, self.topology)
         elif choice in (2, 3, 4):
-            self.modules_flow(MENU_ITEMS[choice])
+            self.modules_flow(MENU_ITEMS[choice][1])
         elif choice == 5:
             self.services_flow()
         elif choice == 6:
@@ -149,17 +171,36 @@ class App:
         index = 0
         while True:
             height, _width = draw_frame(self.win, "Управление службами")
+            win = self.win
+            safe_addstr(win, 1, 2,
+                        f"{'ID':14} {'СЛУЖБА':22} {'СОСТОЯНИЕ':14} ПАКЕТ",
+                        attr("accent", curses.A_BOLD))
             for i, module in enumerate(modules):
                 status = module.status()
-                attr = curses.A_REVERSE if i == index else 0
-                safe_addstr(
-                    self.win, 2 + i, 2,
-                    f"{module.id:14} {module.service:22} {status.service:14} installed={'да' if status.installed else 'нет'}",
-                    attr,
+                y = 2 + i
+                if y >= height - 3:
+                    break
+                if i == index:
+                    safe_addstr(win, y, 2,
+                                f"{module.id:14} {module.service:22} {status.service:14} "
+                                f"{'да' if status.installed else 'нет'}",
+                                attr("sel", curses.A_BOLD))
+                    continue
+                service_style = {"active": "ok", "failed": "err", "inactive": "warn"}.get(
+                    status.service, "dim"
                 )
-            draw_footer(self.win, "↑/↓ выбор  s старт  x стоп  r перезапуск  e автозапуск  q выход")
-            self.win.refresh()
-            key = self.win.getch()
+                x = 2
+                for text, style in [
+                    (f"{module.id:14} ", "accent"),
+                    (f"{module.service:22} ", ""),
+                    (f"{status.service:14} ", service_style),
+                    (("да" if status.installed else "нет"), "ok" if status.installed else "dim"),
+                ]:
+                    safe_addstr(win, y, x, text, attr(style))
+                    x += len(text)
+            draw_footer(win, "↑/↓ выбор  s старт  x стоп  r перезапуск  e автозапуск  q выход")
+            win.refresh()
+            key = win.getch()
             if key in (curses.KEY_UP, ord("k")):
                 index = max(0, index - 1)
                 continue
@@ -184,49 +225,57 @@ class App:
                 self.win.refresh()
                 message(
                     self.win,
-                    f"systemctl {action} {module.service}\nкод: {out.returncode}\n{(out.stdout + out.stderr).strip()[:500]}",
+                    f"systemctl {action} {module.service}\nкод: {out.returncode}\n"
+                    f"{(out.stdout + out.stderr).strip()[:500]}",
                 )
 
     # -- проверки ------------------------------------------------------
     def validate_flow(self) -> None:
         validator = ValidationEngine()
-        lines = []
+        lines: list = []
         for module in self.modules.all():
             status = module.status()
             if not status.installed and status.config_state == "absent":
                 continue
-            lines.append(f"== {module.id} ==")
+            lines.append((f"▌ {module.id}", "accent"))
             checks = validator.module_health(module)
             if not checks:
-                lines.append("  нет проверок")
+                lines.append(("  нет проверок", "dim"))
             for check in checks:
+                style = {"ok": "ok", "fail": "err", "skip": "warn"}[check.status]
                 mark = {"ok": "ok  ", "fail": "FAIL", "skip": "skip"}[check.status]
-                lines.append(f"  [{mark}] {check.name}  {check.detail}")
+                lines.append((f"  [{mark}] {check.name}  {check.detail}", style))
             lines.append("")
-        pager(self.win, "Проверка инфраструктуры", lines or ["Нет установленных компонентов для проверки."])
+        pager(self.win, "Проверка инфраструктуры", lines or
+              [("Нет установленных компонентов для проверки.", "dim")])
 
     # -- логи ----------------------------------------------------------
     def logs_flow(self) -> None:
         if self.log_file is None:
             message(self.win, "Лог не найден. Запустите ulim с правами или проверьте ULIM_LOG_DIR.")
             return
-        pager(self.win, f"Логи: {self.log_file}", tail_log(self.log_file, 500))
+        lines = [(line, "err" if "ERROR" in line else ("warn" if "WARNING" in line else ""))
+                 for line in tail_log(self.log_file, 500)]
+        pager(self.win, f"Логи: {self.log_file}", lines)
 
     # -- настройки -----------------------------------------------------
     def settings_flow(self) -> None:
         while True:
             draw_frame(self.win, "Настройки системы")
-            lines = [
-                f"dry-run: {'ВКЛ — изменения только показываются' if self.dry_run else 'ВЫКЛ — изменения применяются'}",
-                f"бэкапы:  {os.environ.get('ULIM_BACKUP_DIR', '/var/backups/ulim')}",
-                f"состояние: {os.environ.get('ULIM_STATE_FILE', '/var/lib/ulim/state.json')}",
-                f"лог:     {self.log_file or 'нет'}",
-                f"root:    {'да' if is_root() else 'нет (применение изменений недоступно)'}",
-                "",
-                "d — переключить dry-run, q — выход",
+            rows = [
+                ("dry-run", "ВКЛ — изменения только показываются" if self.dry_run
+                 else "ВЫКЛ — изменения применяются", "ok" if self.dry_run else "warn"),
+                ("бэкапы", os.environ.get("ULIM_BACKUP_DIR", "/var/backups/ulim"), ""),
+                ("состояние", os.environ.get("ULIM_STATE_FILE", "/var/lib/ulim/state.json"), ""),
+                ("лог", str(self.log_file or "нет"), ""),
+                ("root", "да" if is_root() else "нет (применение изменений недоступно)",
+                 "ok" if is_root() else "warn"),
             ]
-            for i, line in enumerate(lines):
-                safe_addstr(self.win, 2 + i, 2, line)
+            for i, (key, value, style) in enumerate(rows):
+                safe_addstr(self.win, 2 + i, 2, f"{key + ':':12}", attr("accent", curses.A_BOLD))
+                safe_addstr(self.win, 2 + i, 14, value, attr(style))
+            safe_addstr(self.win, 2 + len(rows) + 1, 2,
+                        "d — переключить dry-run, q — выход", attr("dim"))
             self.win.refresh()
             key = self.win.getch()
             if key == ord("d"):
@@ -235,5 +284,10 @@ class App:
                 return
 
 
+def _main(win) -> int:
+    init_theme()
+    return App(win).run()
+
+
 def run_app() -> int:
-    return curses.wrapper(lambda win: App(win).run())
+    return curses.wrapper(_main)

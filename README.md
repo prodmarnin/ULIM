@@ -136,7 +136,8 @@ sudo ./bin/ulim deploy DE-HQ-SRV dnsmasq
 - Python 3.10+ (только стандартная библиотека);
 - `iproute2`; для проверки конкретных модулей нужны их пакеты
   (`dnsmasq`, `nginx`, `frr`, `wireguard-tools`, `fail2ban`, `ufw`) и root;
-- для TUI: терминал UTF-8 (curses из стандартной библиотеки).
+- для TUI: терминал UTF-8 и модуль curses (в Fedora входит в python3;
+  в ALT/Debian ставится отдельно: python3-curses).
 
 ## Тесты
 

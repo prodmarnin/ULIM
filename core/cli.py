@@ -472,10 +472,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def cmd_tui(args) -> int:
-    from ui.app import run_app
-
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         print("TUI требует терминал. Используйте подкоманды (ulim --help).")
+        return 1
+    try:
+        from ui.app import run_app
+    except ImportError as exc:
+        print(
+            f"TUI недоступен: {exc}.\n"
+            "Установите модуль curses (ALT/Debian: python3-curses) "
+            "или используйте подкоманды: ulim --help."
+        )
         return 1
     return run_app()
 

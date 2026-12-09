@@ -52,11 +52,11 @@ def _os_release(path: Path = Path("/etc/os-release")) -> dict[str, str]:
 
 
 def detect_package_manager() -> str:
-    """Первый доступный менеджер пакетов: dnf, apt, pacman, zypper."""
-    for name in ("dnf", "apt-get", "pacman", "zypper"):
-        if shutil.which(name):
-            return "apt" if name == "apt-get" else name
-    return ""
+    """Основной менеджер пакетов (см. core/packaging.py): apt, dnf, ..."""
+    from core.packaging import detect_manager  # без цикла импорта
+
+    manager = detect_manager()
+    return manager.id if manager else ""
 
 
 def detect_system() -> SystemInfo:
@@ -100,6 +100,7 @@ def run(
             list(args),
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=timeout,
             check=check,
             input=input_text,

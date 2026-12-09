@@ -1,0 +1,225 @@
+"""Универсальный пакетный слой ULIM.
+
+Поддерживаются менеджеры пакетов:
+    apt (Debian/Ubuntu/ALT), dnf, yum, pacman, zypper, apk, xbps, eopkg, emerge.
+
+Установка файлов:
+    *.rpm  → dnf/yum/zypper/apt (ALT понимает rpm) или rpm -Uvh;
+    *.deb  → dpkg -i (+ зависимост��) или apt; на rpm-системах — alien,
+             если он установлен;
+    *.apk, *.pkg.tar.*, *.xbps, *.eopkg → соответствующим менеджером.
+
+Все функции с dry_run=True только возвращают команду, ничего не меняя.
+"""
+from __future__ import annotations
+
+import shutil
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+
+DRY = "dry-run"
+
+
+@dataclass(frozen=True)
+class PackageManager:
+    id: str
+    binary: str
+    install: tuple[str, ...]
+    update: tuple[str, ...] = ()
+    query: tuple[str, ...] = ()
+    file_install: tuple[str, ...] = ()
+    file_exts: tuple[str, ...] = field(default=())
+
+    def install_argv(self, names: list[str]) -> list[str]:
+        return [*self.install, *names]
+
+    def file_argv(self, path: str) -> list[str]:
+        return [*self.file_install, path]
+
+
+MANAGERS: tuple[PackageManager, ...] = (
+    PackageManager(
+        "apt", "apt-get", ("apt-get", "install", "-y"), ("apt-get", "update"),
+        query=("dpkg", "-s"), file_install=("apt-get", "install", "-y"), file_exts=(".deb", ".rpm"),
+    ),
+    PackageManager(
+        "dnf", "dnf", ("dnf", "install", "-y"), (),
+        query=("rpm", "-q"), file_install=("dnf", "install", "-y"), file_exts=(".rpm",),
+    ),
+    PackageManager(
+        "yum", "yum", ("yum", "install", "-y"), (),
+        query=("rpm", "-q"), file_install=("yum", "install", "-y"), file_exts=(".rpm",),
+    ),
+    PackageManager(
+        "pacman", "pacman", ("pacman", "-S", "--noconfirm"), ("pacman", "-Sy"),
+        query=("pacman", "-Q"), file_install=("pacman", "-U", "--noconfirm"),
+        file_exts=(".pkg.tar.zst", ".pkg.tar.xz", ".pkg.tar.gz"),
+    ),
+    PackageManager(
+        "zypper", "zypper", ("zypper", "--non-interactive", "install"), ("zypper", "refresh"),
+        query=("rpm", "-q"), file_install=("zypper", "--non-interactive", "install"),
+        file_exts=(".rpm",),
+    ),
+    PackageManager(
+        "apk", "apk", ("apk", "add"), ("apk", "update"),
+        query=("apk", "info", "-e"), file_install=("apk", "add"), file_exts=(".apk",),
+    ),
+    PackageManager(
+        "xbps", "xbps-install", ("xbps-install", "-y"), ("xbps-install", "-S"),
+        query=("xbps-query",), file_install=("xbps-install", "-y"), file_exts=(".xbps",),
+    ),
+    PackageManager(
+        "eopkg", "eopkg", ("eopkg", "install", "-y"), ("eopkg", "update-repo"),
+        query=("eopkg", "info"), file_install=("eopkg", "install", "-y"),
+        file_exts=(".eopkg",),
+    ),
+    PackageManager(
+        "emerge", "emerge", ("emerge",), query=("qlist",),
+    ),
+)
+
+
+def _which(name: str) -> str | None:
+    return shutil.which(name)
+
+
+def detect_managers() -> list[PackageManager]:
+    """Все пакетные менеджеры, доступные в системе (по наличию бинарника)."""
+    return [manager for manager in MANAGERS if _which(manager.binary)]
+
+
+def detect_manager() -> PackageManager | None:
+    """Основной менеджер: первый по приоритету (apt → dnf → yum → ...)."""
+    managers = detect_managers()
+    return managers[0] if managers else None
+
+
+def _run(argv: list[str], timeout: float = 600.0) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(
+            argv, capture_output=True, text=True, errors="replace", timeout=timeout
+        )
+    except FileNotFoundError:
+        return subprocess.CompletedProcess(argv, 127, "", f"не найдено: {argv[0]}")
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(argv, 124, "", f"таймаут {timeout}с")
+
+
+def _query_binaries(manager: PackageManager | None) -> list[list[str]]:
+    """Чем проверять установленность пакета: менеджер + rpm/dpkg как fallback.
+
+    Нужно для ALT: apt-get есть, но база пакетов — RPM.
+    """
+    queries: list[list[str]] = []
+    if manager and manager.query and _which(manager.query[0]):
+        queries.append(list(manager.query))
+    for fallback in (("rpm", "-q"), ("dpkg", "-s")):
+        if _which(fallback[0]) and list(fallback) not in queries:
+            queries.append(list(fallback))
+    return queries
+
+
+def is_installed(name: str, manager: PackageManager | None = None) -> bool:
+    """Установлен ли пакет (по первой доступной базе пакетов)."""
+    for query in _query_binaries(manager or detect_manager()):
+        if _run([*query, name], timeout=15).returncode == 0:
+            return True
+    return False
+
+
+def installed_version(name: str, manager: PackageManager | None = None) -> str:
+    """Версия установленного пакета, если удалось узнать."""
+    if _which("rpm"):
+        out = _run(["rpm", "-q", "--qf", "%{VERSION}", name], timeout=15)
+        if out.returncode == 0:
+            return out.stdout.strip()
+    if _which("dpkg-query"):
+        out = _run(["dpkg-query", "-W", "-f=${Version}", name], timeout=15)
+        if out.returncode == 0:
+            return out.stdout.strip()
+    return ""
+
+
+def install(names: list[str], *, dry_run: bool = False, manager: PackageManager | None = None) -> tuple[bool, str]:
+    """Установить пакеты по именам. (успех, пояснение)."""
+    manager = manager or detect_manager()
+    if manager is None:
+        return False, "менеджер пакетов не найден"
+    argv = manager.install_argv(names)
+    if dry_run:
+        return True, f"{DRY}: {' '.join(argv)}"
+    out = _run(argv)
+    ok = out.returncode == 0
+    return ok, (f"{' '.join(argv)}: код {out.returncode}\n" + (out.stdout + out.stderr).strip()[-500:])
+
+
+def update(*, dry_run: bool = False, manager: PackageManager | None = None) -> tuple[bool, str]:
+    """Обновить индексы пакетов (apt-get update и аналоги)."""
+    manager = manager or detect_manager()
+    if manager is None or not manager.update:
+        return True, "обновление индексов не требуется"
+    if dry_run:
+        return True, f"{DRY}: {' '.join(manager.update)}"
+    out = _run(list(manager.update), timeout=300)
+    return out.returncode == 0, (out.stdout + out.stderr).strip()[-300:]
+
+
+def install_file(path: str | Path, *, dry_run: bool = False, manager: PackageManager | None = None) -> tuple[bool, str]:
+    """Установить локальный пакет (.rpm/.deb/...). (успех, пояснение).
+
+    Сначала менеджер по расширению, затем разумные fallback:
+      .deb без dpkg → alien (если есть) → установка полученного rpm;
+      .rpm без rpm-менеджера → rpm -Uvh напрямую.
+    """
+    file = Path(path)
+    if not file.is_file():
+        return False, f"файл не найден: {file}"
+    suffix = "".join(file.suffixes[-2:]) if file.suffixes[-1:] == [".zst"] else file.suffix
+    manager = manager or detect_manager()
+
+    candidates: list[list[str]] = []
+    # apt ставит .deb только при наличии dpkg (Debian/Ubuntu), а .rpm — при наличии rpm
+    # (ALT Linux: apt-get поверх RPM-базы). Несовместимое расширение не предлагаем.
+    apt_compatible = not (
+        (suffix == ".deb" and manager and manager.id == "apt" and not _which("dpkg"))
+        or (suffix == ".rpm" and manager and manager.id == "apt" and not _which("rpm"))
+    )
+    if (
+        manager and apt_compatible
+        and (suffix in manager.file_exts or not manager.file_exts)
+        and manager.file_install and _which(manager.file_install[0])
+    ):
+        candidates.append(manager.file_argv(str(file)))
+    if suffix == ".rpm" and _which("rpm"):
+        candidates.append(["rpm", "-Uvh", "--replacepkgs", str(file)])
+    if suffix == ".deb":
+        if _which("dpkg"):
+            candidates.append(["dpkg", "-i", str(file)])
+            if _which("apt-get"):
+                candidates.append(["apt-get", "install", "-f", "-y"])
+        if _which("alien"):
+            candidates.append(["alien", "-r", str(file)])
+    if not candidates:
+        return False, f"нечем установить {file.name}: нет подходящего менеджера (расширение {suffix})"
+
+    if dry_run:
+        return True, f"{DRY}: " + " ; ".join(" ".join(c) for c in candidates)
+    details = []
+    for argv in candidates:
+        out = _run(argv)
+        details.append(f"{' '.join(argv)} → код {out.returncode}")
+        if out.returncode != 0:
+            return False, "; ".join(details) + "\n" + (out.stdout + out.stderr).strip()[-400:]
+    return True, "; ".join(details)
+
+
+def describe_managers() -> list[str]:
+    """Таблица доступных менеджеров для CLI/TUI."""
+    lines = []
+    for manager in detect_managers():
+        lines.append(
+            f"{manager.id:8} {manager.binary:14} установка: {' '.join(manager.install)}"
+            + (f"  файлы: {', '.join(manager.file_exts)}" if manager.file_exts else "")
+        )
+    return lines or ["менеджеры пакетов не найдены"]

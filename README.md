@@ -23,6 +23,24 @@ sudo ./bin/ulim apply dnsmasq        # применение (спросит по
 
 План и dry-run работают без root; применение требует root.
 
+## Пакеты и локальные файлы
+
+ULIM работает с любым пакетным менеджером: **apt, dnf, yum, pacman, zypper,
+apk, xbps, eopkg, emerge**. Установка файлов: `.rpm`, `.deb`, `.apk`,
+`.pkg.tar.*`, `.xbps`, `.eopkg` (для `.deb` на rpm-системе нужен dpkg или alien).
+
+```sh
+./bin/ulim pkg managers                    # что найдено в системе
+./bin/ulim pkg install htop --dry-run      # показать команду
+sudo ./bin/ulim pkg install htop           # установить
+sudo ./bin/ulim pkg file /path/pkg.rpm      # локальный .rpm
+sudo ./bin/ulim pkg file /path/pkg.deb      # локальный .deb
+./bin/ulim pkg query htop                  # установлен ли
+```
+
+Проверка установленности пакета использует доступную базу (ALT Linux:
+`apt-get` для установки, `rpm` для проверки).
+
 ## Архитектура
 
 Пять слоёв, связанных единым API ядра:

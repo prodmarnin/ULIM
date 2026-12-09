@@ -213,6 +213,8 @@ def fleet_issues(scans: list[HostScan]) -> list[FleetIssue]:
                 gw = ipaddress.ip_address(route.gateway)
             except ValueError:
                 continue
+            if gw.version == 6 and gw.is_link_local:
+                continue  # link-local next-hop (fe80::) нормален для интерфейса
             if not any(gw in net for net in iface.subnets() if net.version == gw.version):
                 issues.append(FleetIssue(
                     "gateway-outside", "warning",

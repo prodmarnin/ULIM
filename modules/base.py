@@ -218,25 +218,18 @@ class BaseModule:
 
     @staticmethod
     def _pkg_installed(name: str) -> bool:
-        if which("rpm"):
-            return run(["rpm", "-q", name], timeout=10).returncode == 0
-        if which("dpkg"):
-            return run(["dpkg", "-s", name], timeout=10).returncode == 0
-        return False
+        from core.packaging import is_installed
+
+        return is_installed(name)
 
     def _version(self) -> str:
         """Версия пакета, если удалось узнать (без выдумок)."""
-        if self.service:
-            pass
+        from core.packaging import installed_version
+
         for pkg in self.packages_for():
-            if which("rpm"):
-                out = run(["rpm", "-q", "--qf", "%{VERSION}", pkg], timeout=10)
-                if out.returncode == 0 and out.stdout.strip():
-                    return out.stdout.strip()
-            elif which("dpkg-query"):
-                out = run(["dpkg-query", "-W", "-f=${Version}", pkg], timeout=10)
-                if out.returncode == 0 and out.stdout.strip():
-                    return out.stdout.strip()
+            version = installed_version(pkg)
+            if version:
+                return version
         return ""
 
     # -- планирование ------------------------------------------------

@@ -150,12 +150,14 @@ class DeploymentEngine:
         cs.plan.files = files
 
         # 4. запись файлов
+        wrote_any = False
         for change in files:
             if self.dry_run:
                 result.steps.append(Step(mid, "write", change.path, True, "dry-run"))
                 continue
             try:
                 changed = self.backup.write(change.path, change.content, change.mode)
+                wrote_any = wrote_any or changed
                 result.steps.append(Step(mid, "write", change.path, True,
                                          "записан" if changed else "без изменений"))
             except OSError as exc:
@@ -163,7 +165,9 @@ class DeploymentEngine:
                 raise _TransactionError(f"{mid}: не удалось записать {change.path}: {exc}") from exc
 
         # 5. команды
+        commands_ran = False
         for command in cs.commands:
+            commands_ran = True
             if self.dry_run:
                 result.steps.append(Step(mid, "command", command.description, True, "dry-run"))
                 continue
@@ -184,14 +188,20 @@ class DeploymentEngine:
             else:
                 was_active = run(["systemctl", "is-active", unit], timeout=5).returncode == 0
                 enabled = run(["systemctl", "is-enabled", unit], timeout=5).returncode == 0
-                out = run(["systemctl", "enable", "--now", unit], timeout=120)
-                if out.returncode != 0:
-                    result.steps.append(Step(mid, "service", unit, False, (out.stdout + out.stderr).strip()[:500]))
-                    raise _TransactionError(f"{mid}: служба {unit} не запустилась")
-                if was_active:
-                    run(["systemctl", "restart", unit], timeout=120)
-                self._journal_services.append((unit, was_active, not enabled))
-                result.steps.append(Step(mid, "service", unit, True, "active"))
+                if was_active and not wrote_any and not commands_ran:
+                    # ничего не изменилось: не дёргаем службу зря
+                    result.steps.append(Step(mid, "service", unit, True,
+                                             "уже активна, перезапуск не нужен"))
+                else:
+                    out = run(["systemctl", "enable", "--now", unit], timeout=120)
+                    if out.returncode != 0:
+                        result.steps.append(Step(mid, "service", unit, False,
+                                                 (out.stdout + out.stderr).strip()[:500]))
+                        raise _TransactionError(f"{mid}: служба {unit} не запустилась")
+                    if was_active:
+                        run(["systemctl", "restart", unit], timeout=120)
+                    self._journal_services.append((unit, was_active, not enabled))
+                    result.steps.append(Step(mid, "service", unit, True, "active"))
 
         # 7. проверки после применения
         if not self.dry_run:
@@ -211,18 +221,10 @@ class DeploymentEngine:
     # ------------------------------------------------------------------
     @staticmethod
     def _install_packages(pm: str, packages: list[str]) -> tuple[bool, str]:
-        if not pm:
-            return False, "менеджер пакетов не найден"
-        if pm == "apt":
-            argv = ["apt-get", "install", "-y", *packages]
-        elif pm == "dnf":
-            argv = ["dnf", "install", "-y", *packages]
-        elif pm == "pacman":
-            argv = ["pacman", "-S", "--noconfirm", *packages]
-        else:
-            argv = [pm, "install", "-y", *packages]
-        out = run(argv, timeout=600)
-        return out.returncode == 0, (out.stdout + out.stderr).strip()[-500:]
+        """Установка через универсальный слой (apt/dnf/yum/pacman/zypper/apk/...)."""
+        from core.packaging import install
+
+        return install(packages)
 
     # ------------------------------------------------------------------
     def _rollback(self, result: DeploymentResult) -> None:

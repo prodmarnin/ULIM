@@ -8,14 +8,37 @@
 """
 from __future__ import annotations
 
+import re
 import tempfile
 from pathlib import Path
 
 from core.topology import Conflict
-from modules.base import BaseModule, CheckResult, FileChange, ModulePlan
+from modules.base import BaseModule, CheckResult, FileChange, ModulePlan, read_text
 
-CONFIG = "/etc/nginx/conf.d/ulim-nginx.conf"
 HEADER = "# Управляется ULIM (linux-infra-manager). Не редактировать вручную.\n"
+
+
+def nginx_include_dir() -> str:
+    """Каталог include, который находится внутри http{} nginx.conf.
+
+    ALT подключает modules-enabled.d на верхнем уровне (там нельзя server),
+    а conf-enabled.d — внутри http{}; Fedora подключает conf.d внутри http{}.
+    """
+    text = read_text("/etc/nginx/nginx.conf")
+    http_pos = text.find("http {")
+    scope = text[http_pos:] if http_pos >= 0 else text
+    for match in re.findall(r"include\s+(\S+?)/\*\.conf", scope):
+        if Path(match).is_dir():
+            return match
+    for candidate in (
+        "/etc/nginx/conf.d",
+        "/etc/nginx/conf-enabled.d",
+        "/etc/nginx/sites-enabled.d",
+        "/etc/nginx/sites-enabled",
+    ):
+        if Path(candidate).is_dir():
+            return candidate
+    return "/etc/nginx/conf.d"
 
 
 def pick_web_port(port_owner: str, port_free: bool) -> tuple[int, list[str]]:
@@ -42,10 +65,17 @@ class NginxModule(BaseModule):
     description = "Веб-сервер / reverse proxy"
     packages = {"dnf": ["nginx"], "apt": ["nginx"], "default": ["nginx"]}
     service = "nginx"
-    config_paths = [CONFIG]
     provides = ["http"]
     ports = [(80, "tcp")]
     topology_keys = ["subnets", "ports"]
+
+    def __init__(self):
+        self.conf_dir = nginx_include_dir()
+        self.config_paths = [f"{self.conf_dir}/ulim-nginx.conf"]
+
+    @property
+    def conf_path(self) -> str:
+        return self.config_paths[0]
 
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
         plan = ModulePlan(self.id, self.title)
@@ -62,9 +92,13 @@ class NginxModule(BaseModule):
         plan.settings["server_name"] = hostname
         plan.settings["root"] = pick_root(["/usr/share/nginx/html", "/var/www/html", "/srv/www"])
         plan.notes.append(f"Сайт: http://{hostname}:{port}/ (root {plan.settings['root']})")
+        plan.settings["address"] = ""
         iface = view.lan_candidates()
         if iface:
-            plan.notes.append(f"Доступен в сети через {iface[0].name} ({iface[0].ipv4()[0].address})")
+            v4 = [a for a in iface[0].ipv4() if a.scope == "global"]
+            plan.settings["address"] = v4[0].address if v4 else ""
+            plan.notes.append(f"Доступен в сети через {iface[0].name} ({plan.settings['address']})")
+        plan.notes.append(f"Конфиг: {self.conf_path} (каталог include из nginx.conf)")
         plan.service_actions = ["enable", "restart"]
         return plan
 
@@ -90,7 +124,8 @@ class NginxModule(BaseModule):
     }}
 }}
 """
-        return [FileChange(path=CONFIG, content=content, reason="конфигурация виртуального хоста nginx")]
+        return [FileChange(path=self.conf_path, content=content,
+                           reason="конфигурация виртуального хоста nginx")]
 
     def validate_static(self, files: list[FileChange]) -> list[CheckResult]:
         binary = self.tool("nginx")
@@ -122,6 +157,13 @@ class NginxModule(BaseModule):
 
         validator = ValidationEngine()
         port = (plan.settings.get("port") if plan else None) or 80
-        results = [validator.service("nginx"), validator.tcp_port(port)]
-        results.append(validator.http(f"http://127.0.0.1:{port}/ulim-status"))
+        results = []
+        if self.tool("nginx"):
+            out = self.run(["nginx", "-t"])
+            results.append(CheckResult("nginx -t", out.returncode == 0,
+                                       (out.stdout + out.stderr).strip()[-300:]))
+        results.append(validator.service("nginx"))
+        address = (plan.settings.get("address") if plan else "") or "127.0.0.1"
+        results.append(validator.tcp_port(port, host=address))
+        results.append(validator.http(f"http://{address}:{port}/ulim-status"))
         return results

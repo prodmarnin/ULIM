@@ -30,6 +30,7 @@ from core.module_manager import ModuleManager
 from core.network_discovery import Snapshot
 from core.remote import RemoteHost
 from core.state import StateStore
+from core.system import is_root
 from core.topology import Topology
 from core.validation_engine import ValidationEngine
 
@@ -381,6 +382,40 @@ def cmd_verify(args) -> int:
     return 0 if bad == 0 else 1
 
 
+def cmd_pkg(args) -> int:
+    """Пакеты: показать менеджеры, установить по имени или из файла."""
+    from core import packaging
+
+    action = getattr(args, "pkg_cmd", None)
+    if action in (None, "managers"):
+        for line in packaging.describe_managers():
+            print(line)
+        return 0
+    if action == "install":
+        if not args.dry_run and not is_root():
+            print("нужен root: sudo ./bin/ulim pkg install ...")
+            return 1
+        ok, detail = packaging.install(args.names, dry_run=args.dry_run)
+        print(detail)
+        return 0 if ok else 1
+    if action == "file":
+        if not args.dry_run and not is_root():
+            print("нужен root: sudo ./bin/ulim pkg file ...")
+            return 1
+        ok, detail = packaging.install_file(args.path, dry_run=args.dry_run)
+        print(detail)
+        return 0 if ok else 1
+    if action == "query":
+        manager = packaging.detect_manager()
+        installed = packaging.is_installed(args.name, manager)
+        version = packaging.installed_version(args.name, manager) if installed else ""
+        print(f"{args.name}: {'установлен' if installed else 'не установлен'}"
+              + (f", версия {version}" if version else ""))
+        return 0 if installed else 1
+    print("неизвестное действие pkg")
+    return 1
+
+
 def cmd_services(args) -> int:
     _snapshot, _topology, modules, _view = load_context()
     for module in modules.all():
@@ -458,6 +493,19 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("verify", help="проверить работоспособность модуля")
     p.add_argument("module", metavar="ID")
     p.set_defaults(func=cmd_verify)
+
+    p = sub.add_parser("pkg", help="пакеты: менеджеры, установка, локальные файлы")
+    pkg_sub = p.add_subparsers(dest="pkg_cmd")
+    pkg_sub.add_parser("managers", help="доступные пакетные менеджеры")
+    pp = pkg_sub.add_parser("install", help="установить пакеты по имени")
+    pp.add_argument("names", nargs="+", metavar="ИМЯ")
+    pp.add_argument("--dry-run", action="store_true")
+    pp = pkg_sub.add_parser("file", help="установить локальный .rpm/.deb/...")
+    pp.add_argument("path", metavar="ФАЙЛ")
+    pp.add_argument("--dry-run", action="store_true")
+    pp = pkg_sub.add_parser("query", help="установлен ли пакет")
+    pp.add_argument("name", metavar="ИМЯ")
+    p.set_defaults(func=cmd_pkg)
 
     p = sub.add_parser("services", help="службы модулей")
     p.set_defaults(func=cmd_services)

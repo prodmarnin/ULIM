@@ -106,6 +106,23 @@ Network Discovery  →  Topology Engine  →  Configuration Engine
 - у каждого модуля свои проверки (`health`), пропуск (`ok=None`) честно
   отображается как `skip` с причиной.
 
+## Стенд из нескольких машин (`core/inventory.py`, `core/remote.py`, `core/fleet.py`)
+
+- Инвентарь `conf/inventory.conf` (INI): имя узла, host, user, порт, ключ или
+  пароль, become. Пароли не коммитятся (.gitignore), в репозитории только
+  `inventory.example`.
+- Транспорт: `ssh`/`scp`. Ключ → `BatchMode=yes`; пароль → `sshpass -e` с
+  переменной SSHPASS (не в argv, не в логах). На узле — `sudo -n`
+  (NOPASSWD) или `sudo -S` с паролем в stdin.
+- Обнаружение: один SSH-сеанс выполняет те же команды, что и локальное
+  discovery (`ip -j`, `ss`, `systemctl`, `resolvectl`, `/sys`), вывод
+  разбирается теми же парсерами.
+- Анализ стенда: общие подсети (связи), дубли IP между машинами, одна сеть с
+  разными масками, шлюз вне подсети.
+- Применение (`deploy`): тар проекта → scp в `/tmp/ulim-deploy-*` → на узле
+  `ulim apply <модуль>` (локально для узла: свой бэкап, проверки, откат).
+  Агент не нужен: только SSH и python3.
+
 ## Безопасность
 
 - не меняются IP/маршруты существующих интерфейсов и SSH-доступ;

@@ -16,15 +16,19 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
 from core import __version__
 from core.backup import BackupManager
 from core.configuration_engine import ChangeSet, ConfigurationEngine
 from core.context import load_context
 from core.deployment_engine import DeploymentEngine
+from core.fleet import collect_remote, deploy_module, fleet_issues, fleet_lines, shared_subnets
+from core.inventory import load_inventory
 from core.logger import setup_logging, tail_log
 from core.module_manager import ModuleManager
 from core.network_discovery import Snapshot
+from core.remote import RemoteHost
 from core.state import StateStore
 from core.topology import Topology
 from core.validation_engine import ValidationEngine
@@ -131,6 +135,10 @@ def _changeset_json(cs: ChangeSet) -> dict:
     }
 
 
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_INVENTORY = PROJECT_ROOT / "conf" / "inventory.conf"
+
+
 def _get_module(modules: ModuleManager, module_id: str):
     module = modules.get(module_id)
     if module is None:
@@ -204,6 +212,74 @@ def cmd_topology(args) -> int:
     else:
         _print_topology(topology)
     return 0
+
+
+def cmd_hosts(args) -> int:
+    nodes = load_inventory(args.inventory)
+    if not nodes:
+        print(f"Нет узлов: создайте {args.inventory} (пример: conf/inventory.example)")
+        return 1
+    bad = 0
+    for node in nodes:
+        ok, detail = RemoteHost(node).probe()
+        if not ok:
+            bad += 1
+        print(f"[{'ok' if ok else '! '}] {node.describe()}  {detail}")
+    return 0 if bad == 0 else 1
+
+
+def cmd_scan(args) -> int:
+    nodes = load_inventory(args.inventory)
+    if not nodes:
+        print(f"Нет узлов: создайте {args.inventory} (пример: conf/inventory.example)")
+        return 1
+    scans = [collect_remote(node) for node in nodes]
+    if args.json:
+        data = {
+            "hosts": [
+                {
+                    "node": scan.node.name,
+                    "host": scan.node.host,
+                    "ok": scan.ok,
+                    "error": scan.error,
+                    "system": scan.snapshot.system.__dict__ if scan.snapshot else None,
+                    "interfaces": {
+                        name: {
+                            "kind": iface.kind,
+                            "state": iface.state,
+                            "ips": [a.cidr for a in iface.ips],
+                        }
+                        for name, iface in (scan.snapshot.interfaces.items() if scan.snapshot else [])
+                    },
+                    "gateways": scan.snapshot.gateways() if scan.snapshot else [],
+                    "dns": scan.snapshot.dns_servers if scan.snapshot else [],
+                }
+                for scan in scans
+            ],
+            "shared_subnets": shared_subnets(scans),
+            "issues": [issue.__dict__ for issue in fleet_issues(scans)],
+        }
+        print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
+    else:
+        print("\n".join(fleet_lines(scans)))
+    return 0 if all(scan.ok for scan in scans) else 1
+
+
+def cmd_deploy(args) -> int:
+    nodes = load_inventory(args.inventory)
+    node = next((n for n in nodes if n.name == args.node), None)
+    if node is None:
+        raise SystemExit(f"узел {args.node!r} не найден в {args.inventory} (см. ulim hosts)")
+    target = f"{args.module} на {node.name} ({node.target})"
+    if not args.dry_run and not _cli_confirm(f"Применить {target}?", args.yes):
+        return 1
+    result = deploy_module(node, PROJECT_ROOT, args.module, dry_run=args.dry_run)
+    if result.stdout:
+        print(result.stdout.rstrip())
+    if result.stderr:
+        print(result.stderr.rstrip(), file=sys.stderr)
+    print(f"код: {result.returncode}")
+    return 0 if result.returncode == 0 else 1
 
 
 def cmd_modules(args) -> int:
@@ -344,6 +420,23 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("topology", help="модель топологии и конфликты")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_topology)
+
+    p = sub.add_parser("hosts", help="узлы стенда и доступность по SSH")
+    p.add_argument("--inventory", default=str(DEFAULT_INVENTORY))
+    p.set_defaults(func=cmd_hosts)
+
+    p = sub.add_parser("scan", help="обнаружение всех узлов стенда по SSH")
+    p.add_argument("--inventory", default=str(DEFAULT_INVENTORY))
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_scan)
+
+    p = sub.add_parser("deploy", help="применить модуль на узле стенда")
+    p.add_argument("node", metavar="УЗЕЛ")
+    p.add_argument("module", metavar="ID")
+    p.add_argument("--inventory", default=str(DEFAULT_INVENTORY))
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("-y", "--yes", action="store_true")
+    p.set_defaults(func=cmd_deploy)
 
     p = sub.add_parser("modules", help="модули и их состояние")
     p.set_defaults(func=cmd_modules)

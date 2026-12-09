@@ -20,5 +20,6 @@
    коде — латиницей.
 9. После изменений: `python3 -m unittest discover -s tests -t .` и проверка
    `./bin/ulim discover/topology/plan` на реальной машине.
-10. Секреты (ключи WireGuard и т.п.) — только в файлах с правами 600, не в git
-    и не в логах.
+10. Секреты (ключи WireGuard, пароли узлов) — только в файлах с правами 600,
+    не в git и не в логах. `conf/inventory.conf` в .gitignore, в репозитории
+    только `conf/inventory.example`.

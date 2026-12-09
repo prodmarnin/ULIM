@@ -4,3 +4,4 @@ __pycache__/
 out/
 .pytest_cache/
 *.log
+conf/inventory.conf

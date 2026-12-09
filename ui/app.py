@@ -24,6 +24,7 @@ from core.system import is_root, run
 from core.validation_engine import ValidationEngine
 from ui.configuration_view import draw_configure, draw_deployment_result
 from ui.dashboard import draw_dashboard
+from ui.fleet_view import draw_fleet_menu
 from ui.module_menu import draw_module_menu
 from ui.topology_view import draw_topology
 from ui.widgets import (
@@ -41,6 +42,7 @@ from ui.widgets import (
 MENU_ITEMS = [
     ("▣", "Обзор системы"),
     ("◈", "Сетевая топология"),
+    ("⇄", "Узлы стенда (SSH)"),
     ("⚙", "Управление компонентами"),
     ("⇩", "Установка компонентов"),
     ("✦", "Автоматическая настройка"),
@@ -55,6 +57,8 @@ class App:
     def __init__(self, win):
         self.win = win
         self.dry_run = True
+        self.project_root = Path(__file__).resolve().parent.parent
+        self.inventory = Path(os.environ.get("ULIM_INVENTORY", self.project_root / "conf" / "inventory.conf"))
         self.log_file = self._find_log()
         self.refresh()
 
@@ -120,15 +124,20 @@ class App:
             draw_dashboard(self.win, self.snapshot, self.topology, self.modules.all())
         elif choice == 1:
             draw_topology(self.win, self.topology)
-        elif choice in (2, 3, 4):
+        elif choice == 2:
+            draw_fleet_menu(
+                self.win, self.modules.all(), self.dry_run,
+                self.inventory, self.project_root,
+            )
+        elif choice in (3, 4, 5):
             self.modules_flow(MENU_ITEMS[choice][1])
-        elif choice == 5:
-            self.services_flow()
         elif choice == 6:
-            self.validate_flow()
+            self.services_flow()
         elif choice == 7:
-            self.logs_flow()
+            self.validate_flow()
         elif choice == 8:
+            self.logs_flow()
+        elif choice == 9:
             self.settings_flow()
 
     # -- компоненты ---------------------------------------------------

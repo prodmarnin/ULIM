@@ -96,8 +96,9 @@ domains = {s['domain']}
         from core.validation_engine import ValidationEngine
 
         validator = ValidationEngine()
-        if not self.service:
-            return [CheckResult("служба sssd", None, "домен не задан: служба не запускается")]
+        if not self.service or "[domain/" not in read_text(CONFIG):
+            # без [domain/...] sssd не стартует: проверять службу бессмысленно
+            return [CheckResult("служба sssd", None, "домен не настроен: служба не запускается")]
         results = [validator.service(self.service)]
         if self.tool("getent") and plan and plan.settings.get("domain"):
             if not Path("/etc/krb5.keytab").exists():

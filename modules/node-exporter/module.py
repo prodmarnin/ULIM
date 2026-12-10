@@ -18,10 +18,15 @@ class NodeExporterModule(BaseModule):
         "apt": ["prometheus-node-exporter"],
         "default": ["node_exporter"],
     }
-    service = "node_exporter"
     provides = ["metrics"]
     ports = [(9100, "tcp")]
     topology_keys = ["ports"]
+
+    def __init__(self):
+        # пакеты prometheus-node-exporter (apt/dnf) дают юнит
+        # prometheus-node-exporter.service, а не node_exporter:
+        # `systemctl enable --now node_exporter` падал и откатывал apply
+        self.service = self.detect_service("prometheus-node-exporter", "node_exporter")
 
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
         plan = ModulePlan(self.id, self.title)
@@ -41,7 +46,7 @@ class NodeExporterModule(BaseModule):
         from core.validation_engine import ValidationEngine
 
         validator = ValidationEngine()
-        results = [validator.service("node_exporter"), validator.tcp_port(9100)]
+        results = [validator.service(self.service or "node_exporter"), validator.tcp_port(9100)]
         try:
             import urllib.request
 

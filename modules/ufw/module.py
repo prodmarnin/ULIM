@@ -56,7 +56,11 @@ class UfwModule(BaseModule):
         blocked = s.get("firewalld_active") and not s.get("replace_firewalld")
         if blocked:
             plan.commands = []
-            plan.notes.append("Команды не сформированы: сначала остановите firewalld или подтвердите замену")
+            # reconfigure() вызывается на каждый --set: заметка не должна
+            # дублироваться
+            note = "Команды не сформированы: сначала остановите firewalld или подтвердите замену"
+            if note not in plan.notes:
+                plan.notes.append(note)
             return
         if s.get("firewalld_active") and s.get("replace_firewalld"):
             commands += [

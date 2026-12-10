@@ -38,12 +38,30 @@ class HaproxyModule(BaseModule):
             plan.warnings.append("Нет свободного порта 8080-8099 для frontend")
             return plan
         backend = 0
-        for (proto, port), _owner in view.planned_ports.items():
-            if proto == "tcp" and port in (80, 8080):
+        # backend — локальный веб-сервер: порт из планов других модулей или
+        # реально слушающий 80. Свой frontend исключаем: иначе backend
+        # указывал бы на HAProxy и он ходил бы сам в себя.
+        used = view.used_ports()
+        planned = {
+            port for (proto, port), owner in view.planned_ports.items()
+            if proto == "tcp" and owner != self.id
+        }
+        for port in (80, 8080):
+            if port == frontend:
+                continue
+            if ("tcp", port) in used or port in planned:
                 backend = port
+                break
         if backend == 0:
-            backend = 80 if not view.port_free(80, "tcp") else 8000
+            fallback = 80 if 80 != frontend else 8080
+            backend = fallback
+            plan.warnings.append(
+                f"Локальный веб-сервер не обнаружен: backend 127.0.0.1:{backend} "
+                "(проверьте вручную или задайте --set haproxy:backend_port=...)"
+            )
         plan.settings.update({"frontend_port": frontend, "backend_port": backend})
+        # порт frontend должен быть виден firewall-модулям (ufw/firewalld)
+        plan.settings["planned_ports"] = [["tcp", frontend]]
         plan.notes.append(f"Frontend: tcp/{frontend} → backend 127.0.0.1:{backend}")
         plan.service_actions = ["enable", "restart"]
         return plan

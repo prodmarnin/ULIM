@@ -40,6 +40,21 @@ class BackupTest(unittest.TestCase):
             self.assertFalse(backup.write(target, "same\n"))
             self.assertEqual(backup.backup_set.entries, [])
 
+    def test_directory_restored_on_rollback(self):
+        # backup() умеет копировать каталог через copytree, значит откат
+        # должен вернуть каталог к исходному состоянию, а не падать на copy2.
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "confdir"
+            target.mkdir()
+            (target / "a.conf").write_text("old\n", encoding="utf-8")
+            backup = BackupManager(root=Path(tmp) / "backups", stamp="test")
+            backup.backup(target)
+            (target / "a.conf").write_text("new\n", encoding="utf-8")
+            (target / "b.conf").write_text("added\n", encoding="utf-8")
+            self.assertEqual(backup.restore_all(), [])
+            self.assertEqual((target / "a.conf").read_text(encoding="utf-8"), "old\n")
+            self.assertFalse((target / "b.conf").exists())
+
     def test_manifest_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "f.conf"

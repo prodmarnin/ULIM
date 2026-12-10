@@ -25,7 +25,7 @@ from core.context import load_context
 from core.deployment_engine import DeploymentEngine
 from core.fleet import collect_remote, deploy_module, fleet_issues, fleet_lines, shared_subnets
 from core.inventory import load_inventory
-from core.logger import setup_logging, tail_log
+from core.logger import DEFAULT_LOG_DIR, setup_logging, tail_log
 from core.module_manager import ModuleManager
 from core.network_discovery import Snapshot
 from core.remote import RemoteHost
@@ -120,11 +120,29 @@ def _print_changeset(cs: ChangeSet, show_diff: bool = True) -> None:
                 print(diff.rstrip())
 
 
+SECRET_SETTING_MARKS = ("password", "passwd", "secret", "private", "token")
+
+
+def _redacted_settings(settings: dict) -> dict:
+    """Настройки плана без секретов.
+
+    `ulim plan --json` печатает plan.settings целиком, поэтому пароль
+    samba-dc:admin_password уходил в вывод и в логи терминала.
+    """
+    result: dict = {}
+    for key, value in settings.items():
+        if any(mark in str(key).lower() for mark in SECRET_SETTING_MARKS):
+            result[key] = "***" if value else ""
+        else:
+            result[key] = value
+    return result
+
+
 def _changeset_json(cs: ChangeSet) -> dict:
     return {
         "module": cs.module_id,
         "title": cs.module.title,
-        "settings": cs.plan.settings,
+        "settings": _redacted_settings(cs.plan.settings),
         "notes": cs.plan.notes,
         "warnings": cs.plan.warnings,
         "assumptions": cs.plan.assumptions,
@@ -426,9 +444,7 @@ def cmd_services(args) -> int:
 
 
 def cmd_logs(args) -> int:
-    from pathlib import Path
-
-    log_dir = Path(__import__("os").environ.get("ULIM_LOG_DIR", "/var/log/ulim"))
+    log_dir = DEFAULT_LOG_DIR
     files = sorted(log_dir.glob("*.log")) if log_dir.is_dir() else []
     if not files:
         print(f"логов нет в {log_dir} (запускали ли ulim с правами?)")

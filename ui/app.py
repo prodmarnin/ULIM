@@ -161,6 +161,7 @@ class App:
     def apply_changesets(self, changesets) -> None:
         curses.def_prog_mode()
         curses.endwin()
+        result = None
         try:
             engine = DeploymentEngine(
                 BackupManager(),
@@ -172,7 +173,10 @@ class App:
         finally:
             curses.reset_prog_mode()
             self.win.refresh()
-        draw_deployment_result(self.win, result)
+        # При исключении внутри apply() result не определён: раньше это давало
+        # UnboundLocalError, который прятал настоящую ошибку.
+        if result is not None:
+            draw_deployment_result(self.win, result)
 
     # -- службы --------------------------------------------------------
     def services_flow(self) -> None:

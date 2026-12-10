@@ -15,6 +15,8 @@ import ipaddress
 import tempfile
 from pathlib import Path
 
+from core.system import run
+from core.topology import Conflict
 from modules.base import BaseModule, CheckResult, FileChange, ModulePlan
 
 WG_DIR = Path("/etc/wireguard")
@@ -25,8 +27,6 @@ HEADER = "# Управляется ULIM (linux-infra-manager). Не редакт
 
 def generate_keypair(wg: str = "wg") -> tuple[str, str] | None:
     """Приватный и публичный ключи WireGuard (None, если инструмент недоступен)."""
-    from core.system import run
-
     private = run([wg, "genkey"], timeout=10)
     if private.returncode != 0 or not private.stdout.strip():
         return None
@@ -36,20 +36,55 @@ def generate_keypair(wg: str = "wg") -> tuple[str, str] | None:
     return private.stdout.strip(), public.stdout.strip()
 
 
-def _read_key(path: Path) -> tuple[str, str] | None:
-    """Ключи из конфига: PrivateKey и PublicKey (для повторных запусков)."""
+def _read_private(path: Path) -> str:
+    """Приватный ключ из секции [Interface] конфига (или пусто)."""
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return None
-    private = public = ""
+        return ""
     for line in text.splitlines():
         line = line.strip()
         if line.startswith("PrivateKey"):
-            private = line.split("=", 1)[1].strip()
-        elif line.startswith("PublicKey"):
-            public = line.split("=", 1)[1].strip()
-    return (private, public) if private and public else None
+            return line.split("=", 1)[1].strip()
+    return ""
+
+
+def _derive_public(wg: str, private: str) -> str:
+    """Публичный ключ, выведенный из приватного (`wg pubkey`)."""
+    out = run([wg, "pubkey"], timeout=10, input_text=private + "\n")
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
+def _keys_from_config(wg: str, path: Path) -> tuple[str, str] | None:
+    """(приватный, публичный) для СВОЕЙ стороны конфига.
+
+    В конфиге есть только свой `PrivateKey`; `PublicKey` в `[Peer]` — ключ
+    собеседника. Раньше публичный ключ брался из `[Peer]`, поэтому при
+    повторном применении сервер и клиент получали ключи друг друга и туннель
+    не поднимался. Публичный всегда выводим из своего приватного.
+    """
+    private = _read_private(path)
+    if not private:
+        return None
+    public = _derive_public(wg, private)
+    if not public:
+        return None
+    return private, public
+
+
+def _pair_for_side(wg: str, path: Path) -> tuple[str, str] | None:
+    """Ключи стороны: из конфига, иначе новые. Существующие не перевыпускаем.
+
+    Если приватный ключ в конфиге есть, но `wg pubkey` не отработал, новые
+    ключи не генерируем: иначе перезапись приватного ключа сломала бы уже
+    настроенных пиров.
+    """
+    keys = _keys_from_config(wg, path)
+    if keys is not None:
+        return keys
+    if _read_private(path):
+        return None
+    return generate_keypair(wg)
 
 
 class WireguardModule(BaseModule):
@@ -67,13 +102,19 @@ class WireguardModule(BaseModule):
         plan = ModulePlan(self.id, self.title)
         subnet = view.free_subnet("10.66.0.0/16", 24)
         if subnet is None:
-            plan.conflicts.append(__import__("core.topology", fromlist=["Conflict"]).Conflict(
+            plan.conflicts.append(Conflict(
                 "no-free-subnet", "critical", "Нет свободной VPN-подсети /24 в 10.66.0.0/16",
             ))
             return plan
         server_ip = subnet.network_address + 1
         client_ip = subnet.network_address + 2
         port = view.free_udp_port(51820)
+        if port is None:
+            plan.conflicts.append(Conflict(
+                "no-free-port", "critical",
+                "Нет свободного UDP-порта в 51820..51900: занят другой службой",
+            ))
+            return plan
         primary = view.primary_interface()
         endpoint = ""
         if primary:
@@ -107,9 +148,9 @@ class WireguardModule(BaseModule):
             plan.settings["keys_pending"] = True
             return plan
 
-        server_keys = _read_key(Path(SERVER_CONF)) or generate_keypair(wg)
+        server_keys = _pair_for_side(wg, Path(SERVER_CONF))
         client_conf = WG_DIR / "clients" / f"{plan.settings['hostname']}.conf"
-        client_keys = _read_key(client_conf) or generate_keypair(wg)
+        client_keys = _pair_for_side(wg, client_conf)
         if not server_keys or not client_keys:
             plan.warnings.append("Не удалось получить ключи WireGuard")
             plan.settings["keys_pending"] = True
@@ -161,9 +202,9 @@ PersistentKeepalive = 25
         if not wg:
             return plan.files
         plan.settings.pop("keys_pending", None)
-        server_keys = _read_key(Path(SERVER_CONF)) or generate_keypair(wg)
+        server_keys = _pair_for_side(wg, Path(SERVER_CONF))
         client_conf = WG_DIR / "clients" / f"{plan.settings['hostname']}.conf"
-        client_keys = _read_key(client_conf) or generate_keypair(wg)
+        client_keys = _pair_for_side(wg, client_conf)
         if not server_keys or not client_keys:
             return plan.files
         plan.settings["server_private"], plan.settings["server_public"] = server_keys

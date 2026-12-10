@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+from core.system import is_debian_family
 from core.topology import Conflict
 from modules.base import BaseModule, CheckResult, FileChange, ModulePlan
 
@@ -19,10 +20,17 @@ class RedisModule(BaseModule):
     title = "Redis"
     description = "In-memory хранилище"
     packages = {"dnf": ["redis"], "apt": ["redis-server"], "default": ["redis"]}
-    service = "redis"
     config_paths = [CONFIG]
     ports = [(6379, "tcp")]
     topology_keys = ["ports"]
+
+    def __init__(self):
+        # пакет redis-server в Debian/Ubuntu даёт юнит redis-server.service;
+        # `systemctl enable --now redis` там падал и откатывал весь apply
+        if is_debian_family():
+            self.service = self.detect_service("redis-server", "redis")
+        else:
+            self.service = self.detect_service("redis", "redis-server")
 
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
         plan = ModulePlan(self.id, self.title)
@@ -52,7 +60,7 @@ maxmemory-policy allkeys-lru
         from core.validation_engine import ValidationEngine
 
         validator = ValidationEngine()
-        results = [validator.service("redis"), validator.tcp_port(6379)]
+        results = [validator.service(self.service or "redis"), validator.tcp_port(6379)]
         if self.tool("redis-cli"):
             out = self.run(["redis-cli", "ping"])
             results.append(CheckResult("redis-cli ping", out.stdout.strip() == "PONG",

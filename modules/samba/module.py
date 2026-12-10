@@ -11,7 +11,7 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
-from core.system import detect_system
+from core.system import is_debian_family
 from modules.base import (
     BaseModule,
     CheckResult,
@@ -37,8 +37,12 @@ class SambaModule(BaseModule):
 
     def __init__(self):
         self.config_paths = [CONFIG]
-        # в Debian/Ubuntu служба называется smbd, на Fedora/ALT — smb
-        self.service = "smbd" if detect_system().package_manager == "apt" else "smb"
+        # в Debian/Ubuntu служба называется smbd, на Fedora/ALT — smb.
+        # Судить по менеджеру пакетов нельзя: в ALT Linux тоже apt-get.
+        if is_debian_family():
+            self.service = self.detect_service("smbd", "smb")
+        else:
+            self.service = self.detect_service("smb", "smbd")
 
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
         plan = ModulePlan(self.id, self.title)

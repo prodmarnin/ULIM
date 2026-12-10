@@ -30,7 +30,11 @@ def free_disks() -> list[str]:
     occupied: set[str] = set()
 
     def walk(device: dict, root: str) -> None:
-        if device.get("mountpoint"):
+        # Занятым считается не только смонтированный диск: раздел, LVM-PV,
+        # crypt или член другого массива означает, что данные там уже есть.
+        # Раньше проверялся только mountpoint, и диск с разделами без
+        # смонтированных ФС показывался как «свободный».
+        if device.get("mountpoint") or device.get("type") in ("part", "lvm", "crypt", "raid"):
             occupied.add(root)
         for child in device.get("children") or []:
             walk(child, root)
@@ -46,6 +50,32 @@ def free_disks() -> list[str]:
         if occupied == before:
             result.append(f"/dev/{root}")
     return result
+
+
+def safe_disks(plan: ModulePlan, disks: list[str]) -> list[str]:
+    """Оставить только диски из списка свободных, остальные — предупредить.
+
+    Пути из --set раньше уходили в `mdadm --create`/`pvcreate` без проверки:
+    опечатка или /dev/sda вместо /dev/sdb уничтожала системный диск.
+    Белый список — free_disks(), который не показывает диски с разделами и ФС.
+    """
+    if run(["lsblk", "--version"], timeout=5).returncode != 0:
+        # без lsblk занятость дисков не определить: не блокируем работу модуля,
+        # но предупреждаем — решение остаётся за человеком, подтверждение
+        # движка всё равно покажет точную команду.
+        plan.warnings.append(
+            "lsblk недоступен: занятость дисков не проверена — сверьте пути вручную"
+        )
+        return list(disks)
+    allowed = set(plan.settings.get("free_disks") or free_disks())
+    safe = [disk for disk in disks if disk in allowed]
+    rejected = [disk for disk in disks if disk not in allowed]
+    if rejected:
+        plan.warnings.append(
+            "Отброшены диски, которые не свободны (есть разделы, ФС или это "
+            "системный диск): " + ", ".join(rejected)
+        )
+    return safe
 
 
 class RaidModule(BaseModule):
@@ -75,7 +105,22 @@ class RaidModule(BaseModule):
         disks = [d.strip() for d in str(raw).split(",") if d.strip()]
         if not disks:
             return []
-        level = str(plan.settings.get("level", "1"))
+        disks = safe_disks(plan, disks)
+        if len(disks) < 2:
+            plan.warnings.append(
+                f"Свободных дисков из параметра меньше двух ({len(disks)}): RAID не создать"
+            )
+            return []
+        level = plan.settings.get("level", "1")
+        # _coerce в CLI превращает строку "1" в True — нормализуем обратно
+        if isinstance(level, bool):
+            level = "1" if level else "0"
+        level = str(level)
+        if level not in ("0", "1", "4", "5", "6", "10"):
+            plan.warnings.append(
+                f"Недопустимый уровень RAID: {level!r} (ожидается 0, 1, 4, 5, 6 или 10)"
+            )
+            return []
         return [CommandAction(
             f"создать RAID{level} из {', '.join(disks)}",
             ["mdadm", "--create", "--run", MD_DEV, "--level", level,

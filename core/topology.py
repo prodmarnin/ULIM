@@ -659,12 +659,19 @@ class TopologyView:
     def port_owner(self, port: int, proto: str = "tcp") -> str:
         return self.used_ports().get((proto, port), "")
 
-    def free_udp_port(self, start: int = 51820, end: int = 51900) -> int:
+    def free_udp_port(self, start: int = 51820, end: int = 51900) -> int | None:
+        """Первый свободный UDP-порт в диапазоне [start, end] или None.
+
+        Диапазон в документации «51820..51900» включает обе границы (раньше
+        end не проверялся). Возвращать занятый порт нельзя: модуль записал бы
+        в конфиг порт, который уже слушает другая служба, и провал выяснился
+        бы только после правки файлов.
+        """
         used = {p for (proto, p) in self.used_ports() if proto == "udp"}
-        for port in range(start, end):
+        for port in range(start, end + 1):
             if port not in used:
                 return port
-        return start
+        return None
 
     def has_dhcp_server(self) -> bool:
         return ("udp", 67) in self.used_ports()

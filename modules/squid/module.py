@@ -52,13 +52,18 @@ class SquidModule(BaseModule):
         s = plan.settings
         if "port" not in s:
             return []
-        lines = [HEADER.rstrip(), f"http_port {s['port']}"]
+        # http_port в фрагменте не дублируем: основной squid.conf дистрибутива
+        # уже содержит его, а второй bind на 3128 не поднимается.
+        lines = [HEADER.rstrip()]
         for i, network in enumerate(s["networks"], 1):
             lines.append(f"acl ulim_net{i} src {network}")
         acls = " ".join(f"ulim_net{i}" for i in range(1, len(s["networks"]) + 1))
         if acls:
+            # только объявленные здесь ACL: раньше в правиле стоял ещё
+            # localnet, которого во фрагменте нет, и каждый `squid -k parse`
+            # падал на неизвестном ACL — модуль нельзя было применить.
             lines += [
-                f"http_access allow localnet {acls}",
+                f"http_access allow {acls}",
                 "http_access deny all",
             ]
         else:
@@ -77,10 +82,12 @@ class SquidModule(BaseModule):
         conf = next((f for f in files if f.path == CONFIG), None)
         if conf is None:
             return []
-        # parse требует полный конфиг: берём фрагмент как основной (этого достаточно
-        # для проверки синтаксиса директив, которые мы пишем)
+        s_port = PORT
+        # Фрагмент подключается через include в основной squid.conf (там уже
+        # есть http_port). Для автономного `squid -k parse` директива нужна,
+        # но только в проверочной копии — иначе squid слушал бы 3128 дважды.
         with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as fh:
-            fh.write(conf.content)
+            fh.write(f"http_port {s_port}\n" + conf.content)
             tmp = fh.name
         try:
             out = self.run([binary, "-k", "parse", "-f", tmp])

@@ -197,16 +197,18 @@ class BaseModule:
         service = "not-configured"
         if self.service:
             out = run(["systemctl", "is-active", self.service], timeout=5)
-            service = out.stdout.strip() or ("inactive" if out.returncode else "inactive")
+            # is-active печатает состояние в stdout; пустой stdout (нет юнита,
+            # нет systemd) означает «не активна».
+            service = out.stdout.strip() or "inactive"
             if service not in ("active", "inactive", "failed", "activating", "deactivating"):
                 service = "inactive"
         config_state = "absent"
         existing = [p for p in self.config_paths if Path(p).exists()]
         if existing:
-            managed = all(
-                "Управляется ULIM" in Path(p).read_text(encoding="utf-8", errors="replace")[:400]
-                for p in existing
-            )
+            # read_text (см. ниже в модуле) не падает на OSError: конфиг с
+            # правами 600 под непривилегированным пользователем раньше ронял
+            # `ulim modules` целиком.
+            managed = all("Управляется ULIM" in read_text(p)[:400] for p in existing)
             config_state = "managed" if managed else "present"
         return ModuleStatus(
             installed=installed,
@@ -244,8 +246,18 @@ class BaseModule:
         return []
 
     def prepare_apply(self, plan: ModulePlan) -> list[FileChange]:
-        """Файлы, которые можно получить только после установки пакетов."""
-        return plan.files
+        """Файлы, которые можно получить только после установки пакетов.
+
+        Базовая реализация пересобирает файлы заново. Это принципиально:
+        render() вызывается при построении плана, когда пакета ещё нет, и для
+        модулей, которые дописывают блок в чужой конфиг (samba, sssd, chrony,
+        zabbix-agent), файла на диске в этот момент не существует. Без
+        повторного рендера дистрибутивный конфиг, созданный пакетом, затирался
+        бы одним блоком ULIM.
+        """
+        files = self.render(plan)
+        plan.files = files
+        return files
 
     def reconfigure(self, plan: ModulePlan) -> list[FileChange]:
         """Пересобрать изменения после правки plan.settings (--set key=value)."""
@@ -257,6 +269,20 @@ class BaseModule:
         return []
 
     # -- утилиты для наследников -------------------------------------
+    @staticmethod
+    def detect_service(*candidates: str) -> str:
+        """Выбрать имя systemd-юнита из вариантов дистрибутивов.
+
+        Пакеты разных дистрибутивов дают разные юниты (smb/smbd,
+        redis/redis-server, node_exporter/prometheus-node-exporter). Сначала
+        проверяем, какой из них реально есть в системе, иначе берём первый —
+        он должен быть именем для «родного» дистрибутива.
+        """
+        for unit in candidates:
+            if which("systemctl") and run(["systemctl", "cat", unit], timeout=5).returncode == 0:
+                return unit
+        return candidates[0]
+
     @staticmethod
     def tool(name: str) -> str | None:
         return shutil.which(name)

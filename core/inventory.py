@@ -18,8 +18,12 @@ inventory.example. Пароль используется через переме
 from __future__ import annotations
 
 import configparser
+import logging
+import os
 from dataclasses import dataclass
 from pathlib import Path
+
+log = logging.getLogger("ulim.inventory")
 
 
 @dataclass
@@ -48,8 +52,14 @@ def load_inventory(path: str | Path) -> list[Node]:
     if not path.is_file():
         return []
     parser = configparser.ConfigParser()
-    parser.read(path, encoding="utf-8")
+    try:
+        parser.read(path, encoding="utf-8")
+    except (configparser.Error, UnicodeDecodeError) as exc:
+        # битый INI раньше давал traceback; теперь — понятный пустой список
+        log.error("инвентарь %s не разобран: %s", path, exc)
+        return []
     nodes: list[Node] = []
+    secrets_found = False
     for section in parser.sections():
         if not section.startswith("node:"):
             continue
@@ -57,6 +67,9 @@ def load_inventory(path: str | Path) -> list[Node]:
         host = data.get("host", "").strip()
         if not host:
             continue
+        password = data.get("password", "").strip()
+        if password:
+            secrets_found = True
         try:
             port = int(data.get("port", "22") or 22)
         except ValueError:
@@ -67,7 +80,26 @@ def load_inventory(path: str | Path) -> list[Node]:
             user=data.get("user", "root").strip() or "root",
             port=port,
             key=data.get("key", "").strip(),
-            password=data.get("password", "").strip(),
+            password=password,
             become=data.getboolean("become", fallback=False),
         ))
+    _check_permissions(path, secrets_found)
     return nodes
+
+
+def _check_permissions(path: Path, has_passwords: bool) -> None:
+    """Файл с паролями должен быть 600 (правило AGENTS: секреты).
+
+    Это предупреждение, а не отказ: разбирать стенд можно и с 640, но пароль
+    в читаемом всеми файле — риск, о котором пользователь обязан узнать.
+    """
+    if not has_passwords or not hasattr(os, "geteuid"):
+        return  # на не-POSIX системах права не проверить
+    try:
+        mode = path.stat().st_mode & 0o777
+    except OSError:
+        return
+    if mode & 0o077:
+        log.warning(
+            "в %s есть пароли, но права %04o: выполните chmod 600 %s", path, mode, path
+        )

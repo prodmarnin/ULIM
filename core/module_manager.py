@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib
 import logging
 import pkgutil
+import sys
 from pathlib import Path
 
 from modules.base import BaseModule
@@ -35,8 +36,8 @@ class ModuleManager:
     def discover(self) -> dict[str, BaseModule]:
         self.modules = {}
         self.errors = []
-        if str(self.modules_dir.parent) not in __import__("sys").path:
-            __import__("sys").path.insert(0, str(self.modules_dir.parent))
+        if str(self.modules_dir.parent) not in sys.path:
+            sys.path.insert(0, str(self.modules_dir.parent))
         for entry in sorted(self.modules_dir.iterdir()):
             if not entry.is_dir() or entry.name.startswith(("_", ".")) or entry.name == "base":
                 continue

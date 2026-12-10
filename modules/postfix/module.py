@@ -26,8 +26,25 @@ class PostfixModule(BaseModule):
         plan = ModulePlan(self.id, self.title)
         hostname = view.snapshot.system.hostname
         domain = hostname.split(".", 1)[1] if "." in hostname else "lan"
-        networks = [str(net) for net in view.used_networks() if net.version == 4]
-        mynetworks = "127.0.0.0/8 " + " ".join(networks)
+        # mynetworks — только локальные сети. used_networks() отдаёт и подсеть
+        # внешнего интерфейса: postfix по умолчанию содержит permit_mynetworks,
+        # и такой mynetworks делал из сервера открытый релей для сети провайдера.
+        primary = view.primary_interface()
+        primary_name = primary.name if primary else ""
+        networks = []
+        for iface in view.interfaces():
+            if iface.kind == "loopback" or iface.name == primary_name:
+                continue
+            for net in iface.subnets():
+                text = str(net)
+                if net.version == 4 and text not in networks:
+                    networks.append(text)
+        mynetworks = " ".join(["127.0.0.0/8", *networks]).strip()
+        if not networks:
+            plan.warnings.append(
+                "Локальных подсетей не найдено: mynetworks только 127.0.0.0/8 — "
+                "клиенты стенда не смогут отправлять почту"
+            )
         desired = {
             "myhostname": hostname,
             "mydomain": domain,

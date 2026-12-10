@@ -32,7 +32,7 @@ from core.network_discovery import (
     parse_services,
 )
 from core.remote import RemoteHost
-from core.system import SystemInfo
+from core.system import SystemInfo, run
 
 # Один SSH-сеанс: все команды discovery с маркерами разделов.
 REMOTE_SCRIPT = r"""
@@ -296,10 +296,16 @@ def deploy_module(
 
     with tempfile.TemporaryDirectory(prefix="ulim-pack-") as tmp:
         archive = Path(tmp) / "ulim.tar.gz"
-        tar = subprocess.run(
+        # Через core.system.run: правило «внешние команды только там», к тому же
+        # появляется таймаут и код 127 вместо необработанного FileNotFoundError,
+        # если tar в системе нет.
+        # conf/inventory.conf исключаем: в нём пароли узлов, а копия проекта
+        # уезжает в /tmp на каждой машине (секреты не должны покидать хост).
+        tar = run(
             ["tar", "-C", str(project_root), "--exclude=.git", "--exclude=__pycache__",
-             "--exclude=*.pyc", "-czf", str(archive), *PROJECT_FILES],
-            capture_output=True, text=True,
+             "--exclude=*.pyc", "--exclude=conf/inventory.conf",
+             "-czf", str(archive), *PROJECT_FILES],
+            timeout=120,
         )
         if tar.returncode != 0:
             return subprocess.CompletedProcess(tar.args, tar.returncode, tar.stdout, tar.stderr)

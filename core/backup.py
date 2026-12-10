@@ -74,6 +74,22 @@ class BackupManager:
         self.stamp = stamp or datetime.now().strftime("%Y%m%d-%H%M%S")
         self.backup_set = BackupSet(directory=self.root / self.stamp)
 
+    def _copy_target(self, src: Path) -> Path:
+        """Путь копии внутри каталога бэкапа.
+
+        Linux: /etc/nginx/nginx.conf → <stamp>/etc/nginx/nginx.conf.
+        Относительный путь или путь с диском (Windows) нельзя подставлять как
+        есть: `directory / str(src)` для абсолютного пути даёт сам оригинал
+        (копия в тот же файл), а «..» выводит за каталог бэкапа. Поэтому диск
+        отбрасываем, разделители приводим к «/», а «..» удаляем.
+        """
+        _drive, rest = os.path.splitdrive(str(src))
+        rest = rest.replace("\\", "/").lstrip("/")
+        parts = [part for part in rest.split("/") if part not in ("", ".", "..")]
+        if not parts:
+            parts = ["файл"]
+        return self.backup_set.directory.joinpath(*parts)
+
     # -- копирование -------------------------------------------------
     def backup(self, path: str | Path) -> BackupEntry:
         """Сохранить файл (или факт его отсутствия) до изменения."""
@@ -87,7 +103,7 @@ class BackupManager:
             mode=(src.stat().st_mode & 0o7777) if existed else None,
         )
         if existed:
-            dest = self.backup_set.directory / str(src).lstrip("/")
+            dest = self._copy_target(src)
             dest.parent.mkdir(parents=True, exist_ok=True)
             if src.is_dir():
                 shutil.copytree(src, dest, dirs_exist_ok=True)
@@ -135,7 +151,17 @@ class BackupManager:
                 src = Path(entry.backup)
                 dest = Path(entry.original)
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dest)
+                if src.is_dir():
+                    # backup() складывает каталоги через copytree, поэтому откат
+                    # должен быть симметричным: copy2 на каталоге падает.
+                    # Каталог возвращаем точно: copytree поверх не удаляет
+                    # файлы, созданные после бэкапа, а откат обязан вернуть
+                    # исходное состояние.
+                    if dest.exists():
+                        shutil.rmtree(dest)
+                    shutil.copytree(src, dest)
+                else:
+                    shutil.copy2(src, dest)
                 if entry.mode is not None:
                     os.chmod(dest, entry.mode)
             except OSError as exc:  # откат не должен падать на полпути

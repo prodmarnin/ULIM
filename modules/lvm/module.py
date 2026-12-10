@@ -10,8 +10,14 @@ pvremove) и выполняются лишь при откате транзак�
 """
 from __future__ import annotations
 
+import re
+
 from modules.base import BaseModule, CheckResult, CommandAction, ModulePlan
-from modules.raid.module import free_disks
+from modules.raid.module import free_disks, safe_disks
+
+# имя VG/LV: буквы, цифры и +_.- ; первый символ не «-», иначе аргумент
+# превратился бы в опцию (например --set lvm:vg=--force)
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+_.-]{0,126}$")
 
 
 class LvmModule(BaseModule):
@@ -39,6 +45,20 @@ class LvmModule(BaseModule):
         lv = str(plan.settings.get("lv", "") or "")
         size = str(plan.settings.get("size", "1G") or "1G")
         if not (pv and vg and lv):
+            return []
+        # диск из --set должен быть в списке свободных: иначе pvcreate стирает
+        # подписи ФС/разделы системного диска
+        safe = safe_disks(plan, [pv])
+        if not safe:
+            plan.warnings.append(f"pvcreate не выполняется: {pv} не свободен")
+            return []
+        pv = safe[0]
+        for name, value in (("vg", vg), ("lv", lv)):
+            if not NAME_RE.match(value):
+                plan.warnings.append(f"недопустимое имя {name}: {value!r}")
+                return []
+        if not re.match(r"^[0-9]+(\.[0-9]+)?[KMGTPkmgtp%]?$", size):
+            plan.warnings.append(f"недопустимый размер LV: {size!r}")
             return []
         return [
             CommandAction(f"pvcreate {pv}", ["pvcreate", pv]),

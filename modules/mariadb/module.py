@@ -39,10 +39,12 @@ class MariadbModule(BaseModule):
 
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
         plan = ModulePlan(self.id, self.title)
-        owner = view.port_owner(3306, "tcp")
+        plan.settings["port"] = 3306
+        port = plan.settings["port"]
+        owner = view.port_owner(port, "tcp")
         if owner and owner not in ("mariadbd", "mysqld"):
             plan.conflicts.append(Conflict(
-                "port-conflict", "critical", f"tcp/3306 занят ({owner})",
+                "port-conflict", "critical", f"tcp/{port} занят ({owner})",
             ))
         address = ""
         candidates = view.lan_candidates()
@@ -50,7 +52,6 @@ class MariadbModule(BaseModule):
             v4 = [a for a in candidates[0].ipv4() if a.scope == "global"]
             address = v4[0].address if v4 else ""
         plan.settings["bind_address"] = address or "127.0.0.1"
-        plan.settings["port"] = 3306
         plan.settings["config_path"] = conf_path()
         plan.notes.append(f"Конфигурация: {plan.settings['config_path']}")
         plan.notes.append(f"Слушает {plan.settings['bind_address']}:3306")
@@ -94,7 +95,15 @@ skip-name-resolve
         from core.validation_engine import ValidationEngine
 
         validator = ValidationEngine()
-        results = [validator.service("mariadb"), validator.tcp_port(3306)]
+        # Проверяем тот адрес и порт, что реально записаны в конфиг: при
+        # bind-address = LAN-IP проверка 127.0.0.1 не могла подключиться и
+        # откатывала корректно применённую базу.
+        bind = (plan.settings.get("bind_address") if plan else "") or "127.0.0.1"
+        try:
+            port = int((plan.settings.get("port") if plan else 0) or 3306)
+        except (TypeError, ValueError):
+            port = 3306
+        results = [validator.service(self.service or "mariadb"), validator.tcp_port(port, bind)]
         admin = self.tool("mariadb-admin") or self.tool("mysqladmin")
         if admin:
             out = self.run([admin, "ping"], timeout=15)

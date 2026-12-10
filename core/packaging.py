@@ -5,7 +5,7 @@
 
 Установка файлов:
     *.rpm  → dnf/yum/zypper/apt (ALT понимает rpm) или rpm -Uvh;
-    *.deb  → dpkg -i (+ зависимост��) или apt; на rpm-системах — alien,
+    *.deb  → dpkg -i (+ зависимости) или apt; на rpm-системах — alien,
              если он установлен;
     *.apk, *.pkg.tar.*, *.xbps, *.eopkg → соответствующим менеджером.
 
@@ -96,14 +96,15 @@ def detect_manager() -> PackageManager | None:
 
 
 def _run(argv: list[str], timeout: float = 600.0) -> subprocess.CompletedProcess:
-    try:
-        return subprocess.run(
-            argv, capture_output=True, text=True, errors="replace", timeout=timeout
-        )
-    except FileNotFoundError:
-        return subprocess.CompletedProcess(argv, 127, "", f"не найдено: {argv[0]}")
-    except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(argv, 124, "", f"таймаут {timeout}с")
+    """Выполнить команду через core.system.run (правило: команды без shell).
+
+    Раньше здесь был собственный subprocess.run: без логирования и с другим
+    поведением при отсутствии бинарника. Единая точка запуска — core.system.run,
+    она же превращает «команды нет» в код 127 и таймаут в код 124.
+    """
+    from core.system import run
+
+    return run(argv, timeout=timeout)
 
 
 def _query_binaries(manager: PackageManager | None) -> list[list[str]]:
@@ -165,6 +166,22 @@ def update(*, dry_run: bool = False, manager: PackageManager | None = None) -> t
     return out.returncode == 0, (out.stdout + out.stderr).strip()[-300:]
 
 
+MULTIPART_SUFFIXES: tuple[str, ...] = (".pkg.tar.zst", ".pkg.tar.xz", ".pkg.tar.gz")
+
+
+def _archive_suffix(name: str) -> str:
+    """Расширение пакета с учётом составных (Arch: linux.pkg.tar.zst).
+
+    Path.suffix даёт «.zst», поэтому такой файл не совпадал с file_exts
+    pacman (".pkg.tar.zst") и установка локального пакета Arch не работала.
+    """
+    lowered = name.lower()
+    for known in MULTIPART_SUFFIXES:
+        if lowered.endswith(known):
+            return known
+    return Path(name).suffix
+
+
 def install_file(path: str | Path, *, dry_run: bool = False, manager: PackageManager | None = None) -> tuple[bool, str]:
     """Установить локальный пакет (.rpm/.deb/...). (успех, пояснение).
 
@@ -175,7 +192,7 @@ def install_file(path: str | Path, *, dry_run: bool = False, manager: PackageMan
     file = Path(path)
     if not file.is_file():
         return False, f"файл не найден: {file}"
-    suffix = "".join(file.suffixes[-2:]) if file.suffixes[-1:] == [".zst"] else file.suffix
+    suffix = _archive_suffix(file.name)
     manager = manager or detect_manager()
 
     candidates: list[list[str]] = []
@@ -206,12 +223,18 @@ def install_file(path: str | Path, *, dry_run: bool = False, manager: PackageMan
     if dry_run:
         return True, f"{DRY}: " + " ; ".join(" ".join(c) for c in candidates)
     details = []
+    errors: list[str] = []
     for argv in candidates:
         out = _run(argv)
         details.append(f"{' '.join(argv)} → код {out.returncode}")
-        if out.returncode != 0:
-            return False, "; ".join(details) + "\n" + (out.stdout + out.stderr).strip()[-400:]
-    return True, "; ".join(details)
+        if out.returncode == 0:
+            return True, "; ".join(details)
+        errors.append((out.stdout + out.stderr).strip()[-400:])
+    # Кандидаты — это цепочка замен, а не взаимоисключающие варианты: `dpkg -i`
+    # часто падает на неудовлетворённых зависимостях, и именно следующий шаг
+    # `apt-get install -f -y` их добирает. Поэтому идём по цепочке до первого
+    # успеха, а не выходим на первой ошибке.
+    return False, "; ".join(details) + "\n" + (errors[-1] if errors else "")
 
 
 def describe_managers() -> list[str]:

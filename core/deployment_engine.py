@@ -140,7 +140,7 @@ class DeploymentEngine:
             if self.dry_run:
                 result.steps.append(Step(mid, "package", " ".join(missing), True, "dry-run: установка пропущена"))
             else:
-                ok, detail = self._install_packages(pm, missing)
+                ok, detail = self._install_packages(missing)
                 result.steps.append(Step(mid, "package", " ".join(missing), ok, detail))
                 if not ok:
                     raise _TransactionError(f"{mid}: не удалось установить пакеты: {' '.join(missing)}")
@@ -188,17 +188,20 @@ class DeploymentEngine:
             else:
                 was_active = run(["systemctl", "is-active", unit], timeout=5).returncode == 0
                 enabled = run(["systemctl", "is-enabled", unit], timeout=5).returncode == 0
-                if was_active and not wrote_any and not commands_ran:
-                    # ничего не изменилось: не дёргаем службу зря
+                # Пропуск оправдан, только если служба уже активна И включена,
+                # и менять нечего. Активная, но не включённая служба (не
+                # переживёт перезагрузку) раньше молча пропускалась.
+                if was_active and enabled and not wrote_any and not commands_ran:
                     result.steps.append(Step(mid, "service", unit, True,
-                                             "уже активна, перезапуск не нужен"))
+                                             "уже активна и включена, перезапуск не нужен"))
                 else:
                     out = run(["systemctl", "enable", "--now", unit], timeout=120)
                     if out.returncode != 0:
                         result.steps.append(Step(mid, "service", unit, False,
                                                  (out.stdout + out.stderr).strip()[:500]))
                         raise _TransactionError(f"{mid}: служба {unit} не запустилась")
-                    if was_active:
+                    # перезапуск имеет смысл только когда конфиг/команды менялись
+                    if was_active and (wrote_any or commands_ran):
                         run(["systemctl", "restart", unit], timeout=120)
                     self._journal_services.append((unit, was_active, not enabled))
                     result.steps.append(Step(mid, "service", unit, True, "active"))
@@ -220,7 +223,7 @@ class DeploymentEngine:
 
     # ------------------------------------------------------------------
     @staticmethod
-    def _install_packages(pm: str, packages: list[str]) -> tuple[bool, str]:
+    def _install_packages(packages: list[str]) -> tuple[bool, str]:
         """Установка через универсальный слой (apt/dnf/yum/pacman/zypper/apk/...)."""
         from core.packaging import install
 
@@ -236,11 +239,22 @@ class DeploymentEngine:
                 errors.append(f"обратная команда {' '.join(argv)}: {(out.stdout + out.stderr).strip()}")
         for unit, was_active, needs_disable in reversed(self._journal_services):
             if was_active:
-                run(["systemctl", "restart", unit], timeout=120)
+                out = run(["systemctl", "restart", unit], timeout=120)
+                action = "restart"
             else:
-                run(["systemctl", "stop", unit], timeout=120)
+                out = run(["systemctl", "stop", unit], timeout=120)
+                action = "stop"
+            if out.returncode != 0:
+                # иначе отчёт «откат выполнен» врёт: служба осталась как была
+                errors.append(
+                    f"systemctl {action} {unit}: {(out.stdout + out.stderr).strip()[:200]}"
+                )
             if needs_disable:
-                run(["systemctl", "disable", unit], timeout=60)
+                out = run(["systemctl", "disable", unit], timeout=60)
+                if out.returncode != 0:
+                    errors.append(
+                        f"systemctl disable {unit}: {(out.stdout + out.stderr).strip()[:200]}"
+                    )
         result.rolled_back = True
         result.steps.append(Step("system", "rollback", "все изменения", not errors,
                                  "; ".join(errors)[:800] if errors else "откат выполнен"))

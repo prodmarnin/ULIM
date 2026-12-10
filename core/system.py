@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import platform
@@ -16,6 +17,35 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 log = logging.getLogger("ulim.cmd")
+
+# аргументы, значение которых нельзя писать в лог
+_SECRET_MARKS = ("password", "passwd", "secret", "token", "privatekey", "adminpass")
+
+
+def _redact(args: list[str] | tuple[str, ...]) -> list[str]:
+    """Скрыть значения секретных аргументов (`--adminpass=...` и т.п.).
+
+    samba-tool принимает пароль аргументом, а run() пишет всю команду в
+    DEBUG-лог, который файловый обработчик складывает в /var/log/ulim:
+    без этой замены пароль администратора домена оказывался в открытом логе.
+    """
+    result: list[str] = []
+    hide_next = False
+    for arg in args:
+        if hide_next:
+            result.append("***")
+            hide_next = False
+            continue
+        name, sep, _value = arg.partition("=")
+        if any(mark in name.lower() for mark in _SECRET_MARKS):
+            if sep:
+                result.append(f"{name}=***")
+            else:
+                result.append(arg)
+                hide_next = True
+            continue
+        result.append(arg)
+    return result
 
 
 @dataclass(frozen=True)
@@ -77,6 +107,23 @@ def is_root() -> bool:
     return os.geteuid() == 0
 
 
+# Debian/Ubuntu и производные. Отдельная проверка нужна потому, что в ALT Linux
+# тоже есть apt-get: судить о дистрибутиве по менеджеру пакетов нельзя.
+DEBIAN_FAMILY = frozenset({
+    "debian", "ubuntu", "linuxmint", "astra", "pop", "raspbian", "devuan", "kali",
+})
+
+
+@functools.lru_cache(maxsize=1)
+def _distro_id_cached() -> str:
+    return _os_release().get("ID", "").strip().lower()
+
+
+def is_debian_family() -> bool:
+    """Дистрибутив из семейства Debian (там другие имена systemd-юнитов)."""
+    return _distro_id_cached() in DEBIAN_FAMILY
+
+
 def which(name: str) -> str | None:
     return shutil.which(name)
 
@@ -94,7 +141,7 @@ def run(
     FileNotFoundError превращается в код 127: так «инструмента нет»
     обрабатывается как обычный неуспех, а не как падение.
     """
-    log.debug("run: %s", " ".join(args))
+    log.debug("run: %s", " ".join(_redact(args)))
     try:
         return subprocess.run(
             list(args),

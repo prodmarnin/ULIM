@@ -305,6 +305,9 @@ class ExtendedModulesTest(unittest.TestCase):
         self.assertEqual(plan.commands, [])
         plan.settings["disks"] = "/dev/sdb,/dev/sdc"
         plan.settings["level"] = "1"
+        # не зависим от дисков реальной машины (на Linux lsblk фильтрует
+        # несуществующие /dev/sdb,/dev/sdc): свободные задаём явно
+        plan.settings["free_disks"] = ["/dev/sdb", "/dev/sdc"]
         module.reconfigure(plan)
         self.assertIn("mdadm", plan.commands[0].argv[0])
         self.assertIn("--create", plan.commands[0].argv)

@@ -47,18 +47,30 @@ class SssdModule(BaseModule):
         s = plan.settings
         if not s.get("domain"):
             return []
-        block = f"""[sssd]
-services = nss, pam
-domains = {s['domain']}
-
-[domain/{s['domain']}]
+        original = read_text(CONFIG)
+        domain_block = f"""[domain/{s['domain']}]
 id_provider = ad
 auth_provider = ad
 access_provider = ad
 ad_domain = {s['domain']}"""
         if s.get("server"):
-            block += f"\nad_server = {s['server']}"
-        return [FileChange(path=CONFIG, content=merge_managed_block(read_text(CONFIG), self.id, block),
+            domain_block += f"\nad_server = {s['server']}"
+        if "[sssd]" in original:
+            # В существующем [sssd] секция уже есть: второй такой же блок сделал
+            # бы конфиг невалидным (дубль секции). Дописываем только [domain/...],
+            # а про domains= честно предупреждаем — его правит админ.
+            block = domain_block
+            plan.warnings.append(
+                f"В {CONFIG} уже есть секция [sssd]: добавьте в неё "
+                f"domains = {s['domain']} вручную (ULIM секцию не дублирует)"
+            )
+        else:
+            block = f"""[sssd]
+services = nss, pam
+domains = {s['domain']}
+
+{domain_block}"""
+        return [FileChange(path=CONFIG, content=merge_managed_block(original, self.id, block),
                            mode=0o600, reason="домен SSSD")]
 
     def validate_static(self, files: list[FileChange]) -> list[CheckResult]:

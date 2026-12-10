@@ -14,10 +14,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from core.system import is_debian_family
 from core.topology import Conflict
 from modules.base import BaseModule, CheckResult, CommandAction, ModulePlan
 
 CONFIG = "/etc/samba/smb.conf"
+# юниты, под которыми может работать samba (файловый сервер или DC)
+SAMBA_UNITS = ("smb", "smbd", "samba", "samba-ad-dc")
 
 
 class SambaDcModule(BaseModule):
@@ -25,11 +28,19 @@ class SambaDcModule(BaseModule):
     title = "Samba DC"
     description = "Контроллер домена Active Directory"
     packages = {"dnf": ["samba"], "apt": ["samba"], "default": ["samba"]}
-    service = "samba"
     conflicts = ["samba"]
     provides = ["directory"]
     ports = [(389, "tcp"), (445, "tcp"), (88, "tcp")]
     topology_keys = ["ports"]
+
+    def __init__(self):
+        # В ALT/Fedora DC работает под юнитом samba, в Debian/Ubuntu его нет:
+        # там контроллер домена — samba-ad-dc. Раньше `systemctl enable --now
+        # samba` на Debian падал уже ПОСЛЕ provision, откатить который нельзя.
+        if is_debian_family():
+            self.service = self.detect_service("samba-ad-dc", "samba")
+        else:
+            self.service = self.detect_service("samba", "samba-ad-dc")
 
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
         plan = ModulePlan(self.id, self.title)
@@ -41,10 +52,12 @@ class SambaDcModule(BaseModule):
         plan.notes.append(f"Realm: {realm}, NetBIOS-домен: {short}")
         if Path(CONFIG).is_file() and Path(CONFIG).stat().st_size > 0:
             plan.warnings.append(f"{CONFIG} уже существует: provision его перезапишет (бэкап будет)")
-        if view.service_active("smb"):
+        running = [unit for unit in SAMBA_UNITS if view.service_active(unit)]
+        if running:
             plan.conflicts.append(Conflict(
                 "samba-running", "critical",
-                "Samba (smb) уже работает: сначала остановите файловый сервер или не делайте DC",
+                f"Samba уже работает ({', '.join(running)}): сначала остановите "
+                "файловый сервер или не делайте DC",
             ))
         plan.warnings.append(
             "Без пароля администратора ничего не выполняется: --set samba-dc:admin_password=..."
@@ -81,7 +94,7 @@ class SambaDcModule(BaseModule):
         from core.validation_engine import ValidationEngine
 
         validator = ValidationEngine()
-        results = [validator.service("samba"), validator.tcp_port(389)]
+        results = [validator.service(self.service or "samba"), validator.tcp_port(389)]
         if self.tool("samba-tool"):
             out = self.run(["samba-tool", "domain", "level", "show"], timeout=20)
             results.append(CheckResult("samba-tool domain level show", out.returncode == 0,

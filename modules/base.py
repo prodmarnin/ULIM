@@ -190,7 +190,13 @@ class BaseModule:
         return list(self.packages.get(pm) or self.packages.get("default") or [])
 
     # -- состояние ---------------------------------------------------
+    # Кэш статуса: TUI перерисовывает списки на каждое нажатие клавиши, а
+    # status() запускает systemctl и запросы к базе пакетов (~50 мс на модуль).
+    _status_cache: ModuleStatus | None = None
+
     def status(self) -> ModuleStatus:
+        if self._status_cache is not None:
+            return self._status_cache
         pm = detect_system().package_manager
         pkgs = self.packages_for(pm)
         installed = all(self._pkg_installed(p) for p in pkgs) if pkgs else True
@@ -210,13 +216,18 @@ class BaseModule:
             # `ulim modules` целиком.
             managed = all("Управляется ULIM" in read_text(p)[:400] for p in existing)
             config_state = "managed" if managed else "present"
-        return ModuleStatus(
+        self._status_cache = ModuleStatus(
             installed=installed,
             service=service if installed else "not-installed",
             version=self._version(),
             config_state=config_state,
             package=pkgs[0] if pkgs else "",
         )
+        return self._status_cache
+
+    def invalidate_status(self) -> None:
+        """Сбросить кэш статуса (после start/stop/перезапуска службы)."""
+        self._status_cache = None
 
     @staticmethod
     def _pkg_installed(name: str) -> bool:

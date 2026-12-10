@@ -322,6 +322,7 @@ class App:
                 curses.def_prog_mode()
                 curses.endwin()
                 out = run(["systemctl", action, module.service], timeout=120)
+                module.invalidate_status()  # состояние службы изменилось
                 curses.reset_prog_mode()
                 self.win.refresh()
                 message(

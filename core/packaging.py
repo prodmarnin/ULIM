@@ -108,16 +108,19 @@ def _run(argv: list[str], timeout: float = 600.0) -> subprocess.CompletedProcess
 
 
 def _query_binaries(manager: PackageManager | None) -> list[list[str]]:
-    """Чем проверять установленность пакета: менеджер + rpm/dpkg как fallback.
+    """Чем проверять установленность пакета: сначала нативная база, потом менеджер.
 
-    Нужно для ALT: apt-get есть, но база пакетов — RPM.
+    rpm/dpkg отвечают за миллисекунды и знают пакеты ALT (apt-get там есть,
+    а база — RPM); запрос apt-get/dnf идёт последним, только если нативного
+    инструмента нет.
     """
     queries: list[list[str]] = []
-    if manager and manager.query and _which(manager.query[0]):
-        queries.append(list(manager.query))
     for fallback in (("rpm", "-q"), ("dpkg", "-s")):
-        if _which(fallback[0]) and list(fallback) not in queries:
+        if _which(fallback[0]):
             queries.append(list(fallback))
+    if manager and manager.query and _which(manager.query[0]):
+        if list(manager.query) not in queries:
+            queries.append(list(manager.query))
     return queries
 
 

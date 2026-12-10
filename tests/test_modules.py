@@ -321,6 +321,27 @@ class ExtendedModulesTest(unittest.TestCase):
         self.assertIn("127.0.0.1:9100", plan.settings["targets"])
 
 
+class StatusCacheTest(unittest.TestCase):
+    def test_status_cached_until_invalidated(self):
+        # TUI зовёт status() на каждую перерисовку: без кэша это ~2 с
+        # подпроцессов на кадр. Кэш сбрасывается после действий над службой.
+        class CountingModule(FakeModule):
+            packages = {"default": ["some-pkg"]}
+            calls = 0
+
+            def _pkg_installed(self, name):  # noqa: ARG002
+                type(self).calls += 1
+                return True
+
+        module = CountingModule("count")
+        module.status()
+        module.status()
+        self.assertEqual(CountingModule.calls, 1)
+        module.invalidate_status()
+        module.status()
+        self.assertEqual(CountingModule.calls, 2)
+
+
 class DependencyTest(unittest.TestCase):
     def test_order_and_resolve(self):
         modules = {

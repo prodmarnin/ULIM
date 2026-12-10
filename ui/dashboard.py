@@ -16,14 +16,12 @@ def _kv(key: str, value: str, style: str = "") -> Line:
 
 def dashboard_lines(snapshot: Snapshot, topology: Topology, modules: list) -> list[Line]:
     system = snapshot.system
-    statuses = [(module, module.status()) for module in modules]
-    installed = sum(1 for _module, status in statuses if status.installed)
     up_interfaces = sum(1 for iface in snapshot.interfaces.values() if iface.up)
     lines: list[Line] = [
         _section("Сводка"),
         _kv("интерфейсы", f"{up_interfaces} UP из {len(snapshot.interfaces)}",
             "ok" if up_interfaces else "warn"),
-        _kv("модули", f"{installed} установлено из {len(modules)}"),
+        _kv("модули", f"{len(modules)} доступно", "accent"),
         _kv("конфликты", str(len(topology.conflicts)),
             "err" if topology.conflicts else "ok"),
         "",
@@ -59,15 +57,23 @@ def dashboard_lines(snapshot: Snapshot, topology: Topology, modules: list) -> li
     else:
         lines.append(("  ✓ конфликтов не обнаружено", "ok"))
     lines += ["", _section("Модули")]
-    for module, status in statuses:
-        installed = "установлен" if status.installed else "нет"
-        style = "ok" if status.installed else "dim"
-        service_style = {
-            "active": "ok", "failed": "err", "inactive": "warn",
-        }.get(status.service, "dim")
-        lines.append((f"  {module.id:14} {installed:12} конфиг: {status.config_state}", style))
-        lines.append((f"  {'':14} служба: {status.service}", service_style))
+    for module in modules:
+        # ленивые строки: status() дорогой, считается при показе и кэшируется
+        lines.append(lambda module=module: _module_line(module, 0))
+        lines.append(lambda module=module: _module_line(module, 1))
     return lines
+
+
+def _module_line(module, part: int):
+    status = module.status()
+    installed = "установлен" if status.installed else "нет"
+    style = "ok" if status.installed else "dim"
+    service_style = {
+        "active": "ok", "failed": "err", "inactive": "warn",
+    }.get(status.service, "dim")
+    if part == 0:
+        return (f"  {module.id:14} {installed:12} конфиг: {status.config_state}", style)
+    return (f"  {'':14} служба: {status.service}", service_style)
 
 
 def draw_dashboard(win, snapshot: Snapshot, topology: Topology, modules: list) -> None:

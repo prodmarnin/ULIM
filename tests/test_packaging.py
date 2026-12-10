@@ -4,6 +4,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from core import packaging
 
@@ -23,6 +24,20 @@ class PackagingTest(unittest.TestCase):
     def test_known_and_unknown_package(self):
         self.assertTrue(packaging.is_installed("bash"))
         self.assertFalse(packaging.is_installed("ulim-точно-нет-такого-пакета"))
+
+    def test_native_query_before_manager(self):
+        # rpm/dpkg знают пакеты ALT и отвечают быстро; запрос менеджера
+        # (apt-get/dnf) идёт последним, только если нативного нет.
+        manager = packaging.PackageManager(
+            "dnf", "dnf", ("dnf", "install", "-y"), query=("dnf", "list", "installed"),
+        )
+        with mock.patch.object(
+            packaging, "_which",
+            side_effect=lambda name: f"/usr/bin/{name}" if name in ("rpm", "dnf") else None,
+        ):
+            queries = packaging._query_binaries(manager)
+        self.assertEqual(queries[0], ["rpm", "-q"])
+        self.assertIn(["dnf", "list", "installed"], queries)
 
     def test_dry_run_install(self):
         ok, detail = packaging.install(["tree"], dry_run=True)

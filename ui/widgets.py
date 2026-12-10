@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import curses
+from collections.abc import Callable
 
 # имя стиля → номер цветовой пары (заполняется в init_theme)
 THEME: dict[str, int] = {}
@@ -163,17 +164,21 @@ def progress_text(offset: int, body: int, total: int) -> str:
 
 
 # ------------------------------------------------------------------ виджеты
-Line = str | tuple[str, str]  # текст или (текст, стиль)
+Line = str | tuple[str, str] | Callable[[], str | tuple[str, str]]
+# строка может быть ленивой: callable вычисляется в момент показа (статусы
+# модулей дорогие, их не нужно считать для строк, до которых не долистали)
 
 
-def _line_attr(line: Line) -> tuple[str, int]:
+def _line_attr(line) -> tuple[str, int]:
+    if callable(line):
+        line = line()
     if isinstance(line, tuple):
         return line[0], attr(line[1])
     return line, 0
 
 
-def put_line(win, y: int, x: int, line: Line) -> None:
-    """Вывести строку Line (текст или (текст, стиль))."""
+def put_line(win, y: int, x: int, line) -> None:
+    """Вывести строку Line (текст, (текст, стиль) или ленивый callable)."""
     text, style = _line_attr(line)
     safe_addstr(win, y, x, text, style)
 

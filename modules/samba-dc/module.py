@@ -28,7 +28,7 @@ class SambaDcModule(BaseModule):
     title = "Samba DC"
     description = "Контроллер домена Active Directory"
     packages = {"dnf": ["samba"], "apt": ["samba"],
-                "alt": ["samba", "samba-common-tools"], "default": ["samba"]}
+                "alt": ["samba-dc"], "default": ["samba"]}
     conflicts = ["samba"]
     provides = ["directory"]
     ports = [(389, "tcp"), (445, "tcp"), (88, "tcp")]
@@ -52,8 +52,13 @@ class SambaDcModule(BaseModule):
         short = realm.split(".")[0][:15]
         plan.settings.update({"realm": realm, "domain": short, "admin_password": ""})
         plan.notes.append(f"Realm: {realm}, NetBIOS-домен: {short}")
+        if "." not in realm:
+            plan.warnings.append(
+                f"Realm «{realm}» без точки: Samba требует вида ДОМЕН.TLD — "
+                f"задайте --set samba-dc:realm=ДОМЕН.TLD"
+            )
         if Path(CONFIG).is_file() and Path(CONFIG).stat().st_size > 0:
-            plan.warnings.append(f"{CONFIG} уже существует: provision его перезапишет (бэкап будет)")
+            plan.warnings.append(f"{CONFIG} уже существует: перед provision он будет перемещён с бэкапом")
         running = [unit for unit in SAMBA_UNITS if view.service_active(unit)]
         if running:
             plan.conflicts.append(Conflict(
@@ -78,13 +83,25 @@ class SambaDcModule(BaseModule):
         if not tool:
             plan.warnings.append("samba-tool не найден: установите samba-common-tools или netcmdplus")
             return []
+        commands: list[CommandAction] = []
+        conf = Path(CONFIG)
+        if conf.is_file() and conf.stat().st_size > 0:
+            # provision не перезаписывает чужой smb.conf (server role=auto),
+            # а падает: убираем его с возможностью отката
+            old_conf = f"{CONFIG}.ulim-before-dc"
+            commands.append(CommandAction(
+                f"убрать старый {CONFIG} (provision его не перезаписывает)",
+                ["mv", CONFIG, old_conf],
+                rollback_argv=["mv", old_conf, CONFIG],
+            ))
         # пароль передаётся аргументом (ограничение samba-tool): виден в ps на время запуска
-        return [CommandAction(
+        commands.append(CommandAction(
             f"provision домена {realm}",
             [tool, "domain", "provision", f"--realm={realm}", f"--domain={short}",
              f"--adminpass={password}", "--server-role=dc", "--use-rfc2307",
              "--dns-backend=SAMBA_INTERNAL"],
-        )]
+        ))
+        return commands
 
     def reconfigure(self, plan: ModulePlan) -> list:
         plan.commands = self._commands(plan)

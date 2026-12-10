@@ -46,7 +46,11 @@ class DockerModule(BaseModule):
   "log-opts": {"max-size": "10m", "max-file": "3"}
 }
 """
-        return [FileChange(path=CONFIG, content=content, reason="ограничение логов Docker")]
+        files = [FileChange(path=CONFIG, content=content, reason="ограничение логов Docker")]
+        # podman-docker печатает баннер в docker info; пустой файл его выключает
+        files.append(FileChange(path="/etc/containers/nodocker", content="",
+                                reason="без баннера podman-docker"))
+        return files
 
     def validate_static(self, files: list[FileChange]) -> list[CheckResult]:
         results = []

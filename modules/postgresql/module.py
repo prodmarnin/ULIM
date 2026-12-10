@@ -63,7 +63,13 @@ class PostgresqlModule(BaseModule):
         validator = ValidationEngine()
         results = [validator.service("postgresql"), validator.tcp_port(5432)]
         if self.tool("psql") and self.tool("runuser"):
-            out = self.run(["runuser", "-u", "postgres", "--", "psql", "-tAc", "select 1"], timeout=15)
+            # -w: не спрашивать пароль интерактивно; при scram-аутентификации
+            # это не провал службы, а незаданный пароль роли postgres
+            out = self.run(["runuser", "-u", "postgres", "--", "psql", "-w", "-tAc", "select 1"], timeout=15)
+            if out.returncode != 0 and "no password supplied" in (out.stderr or ""):
+                results.append(CheckResult("psql select 1", None,
+                                           "нужен пароль postgres (pg_hba scram-sha-256): пропущено"))
+                return results
             results.append(CheckResult("psql select 1", out.returncode == 0 and "1" in out.stdout,
                                        (out.stdout + out.stderr).strip()[:200]))
         return results

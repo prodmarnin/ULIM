@@ -84,29 +84,15 @@ skip-name-resolve
         with tempfile.NamedTemporaryFile("w", suffix=".cnf", delete=False) as fh:
             fh.write(conf.content)
             tmp = fh.name
-        import os
-
-        argv = [binary, f"--defaults-file={tmp}", "--validate-config"]
-        if os.geteuid() == 0:
-            # mariadbd отказывается validating от root без явного пользователя
-            import pwd
-
-            try:
-                pwd.getpwnam("mysql")
-                argv.append("--user=mysql")
-            except KeyError:
-                argv.append("--user=root")
+        # --validate-config открывает настоящие сокеты (падает, если служба уже
+        # работает) - это не чистая проверка. --help --verbose только читает
+        # и разбирает конфиг.
         try:
-            out = self.run(argv)
+            out = self.run([binary, f"--defaults-file={tmp}", "--help", "--verbose"])
         finally:
             Path(tmp).unlink(missing_ok=True)
         detail = (out.stdout + out.stderr).strip()
-        if out.returncode != 0 and "InnoDB" in detail and "registration as a STORAGE ENGINE failed" in detail:
-            # datadir ещё не инициализирован: validate-config пытается открыть
-            # InnoDB до первого запуска службы - синтаксис конфига тут ни при чём
-            return [CheckResult("mariadbd --validate-config", None,
-                                "InnoDB не инициализирован до первого запуска службы")]
-        return [CheckResult("mariadbd --validate-config", out.returncode == 0, detail[-400:])]
+        return [CheckResult("mariadbd --help (проверка конфига)", out.returncode == 0, detail[-400:])]
 
     def health(self, plan: ModulePlan | None = None) -> list[CheckResult]:
         from core.validation_engine import ValidationEngine

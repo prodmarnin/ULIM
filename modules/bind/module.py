@@ -23,6 +23,14 @@ REV_FILE = "/var/named/ulim.zone.rev"
 HEADER = "# Управляется ULIM (linux-infra-manager). Не редактировать вручную.\n"
 
 
+def named_conf() -> str | None:
+    """Основной named.conf дистрибутива (ALT/Fedora или Debian)."""
+    for path in ("/etc/named.conf", "/etc/bind/named.conf.local", "/etc/named.conf.local"):
+        if Path(path).is_file():
+            return path
+    return None
+
+
 def reverse_zone(network: ipaddress.IPv4Network) -> str | None:
     """Обратная зона для /24 (класс C). Для других масок None."""
     if network.prefixlen != 24:
@@ -120,9 +128,12 @@ class BindModule(BaseModule):
         plan.notes.append(f"Зона {domain}, сервер {address.address}")
         if plan.settings["reverse"]:
             plan.notes.append(f"Обратная зона: {plan.settings['reverse']}")
-        plan.warnings.append(
-            f"Подключите include \"{ZONE_CONF}\" в named.conf (путь зависит от дистрибутива)"
-        )
+        conf = named_conf()
+        if conf:
+            plan.notes.append(f"include \"{ZONE_CONF}\" будет добавлен в {conf}")
+        else:
+            plan.warnings.append(
+                f"named.conf не найден: подключите include \"{ZONE_CONF}\" вручную")
         plan.service_actions = ["enable", "restart"]
         return plan
 
@@ -160,6 +171,16 @@ class BindModule(BaseModule):
                 content=reverse_records(network, s["hostname"], s["address"], serial),
                 reason="обратная зона",
             ))
+        conf = named_conf()
+        if conf:
+            include = f'include "{ZONE_CONF}";'
+            current = read_text(conf)
+            if include not in current:
+                files.append(FileChange(
+                    path=conf,
+                    content=current.rstrip("\n") + f"\n\n// ULIM: зоны\n{include}\n",
+                    reason="подключение зоны ULIM в named.conf",
+                ))
         return files
 
     def validate_static(self, files: list[FileChange]) -> list[CheckResult]:

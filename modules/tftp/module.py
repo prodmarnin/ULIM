@@ -17,7 +17,8 @@ class TftpModule(BaseModule):
     id = "tftp"
     title = "TFTP"
     description = "TFTP-сервер (PXE, образы)"
-    packages = {"dnf": ["tftp-server"], "apt": ["tftpd-hpa"], "default": ["tftp-server"]}
+    packages = {"dnf": ["tftp-server"], "apt": ["tftpd-hpa"],
+                "alt": ["tftpd"], "default": ["tftp-server"]}
     provides = ["tftp"]
     ports = [(69, "udp")]
     topology_keys = ["ports"]

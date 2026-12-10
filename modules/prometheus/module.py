@@ -91,5 +91,5 @@ scrape_configs:
         return [
             validator.service("prometheus"),
             validator.tcp_port(9090),
-            validator.http("http://127.0.0.1:9090/-/ready"),
+            validator.http("http://127.0.0.1:9090/-/ready", wait=5),
         ]

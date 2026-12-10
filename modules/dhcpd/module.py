@@ -23,6 +23,7 @@ class DhcpdModule(BaseModule):
     packages = {
         "dnf": ["dhcp-server"],
         "apt": ["isc-dhcp-server"],
+        "alt": ["dhcp-server"],
         "default": ["dhcp-server"],
     }
     service = "dhcpd"

@@ -22,6 +22,7 @@ class SssdModule(BaseModule):
     packages = {
         "dnf": ["sssd", "sssd-ad", "oddjob-mkhomedir"],
         "apt": ["sssd", "sssd-ad", "libpam-sss", "libnss-sss", "oddjob-mkhomedir"],
+        "alt": ["sssd", "sssd-ad", "oddjob-mkhomedir"],
         "default": ["sssd"],
     }
     service = "sssd"

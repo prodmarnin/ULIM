@@ -16,6 +16,7 @@ class NodeExporterModule(BaseModule):
     packages = {
         "dnf": ["golang-github-prometheus-node-exporter"],
         "apt": ["prometheus-node-exporter"],
+        "alt": ["prometheus-node_exporter"],
         "default": ["node_exporter"],
     }
     provides = ["metrics"]

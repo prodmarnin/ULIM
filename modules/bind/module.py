@@ -74,6 +74,7 @@ class BindModule(BaseModule):
     packages = {
         "dnf": ["bind", "bind-utils"],
         "apt": ["bind9", "bind9-utils", "bind9-dnsutils"],
+        "alt": ["bind"],
         "default": ["bind", "bind-utils"],
     }
     service = "named"

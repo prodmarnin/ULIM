@@ -14,7 +14,8 @@ class BorgModule(BaseModule):
     id = "borg"
     title = "BorgBackup"
     description = "Резервное копирование"
-    packages = {"dnf": ["borgbackup"], "apt": ["borgbackup"], "default": ["borgbackup"]}
+    packages = {"dnf": ["borgbackup"], "apt": ["borgbackup"],
+                "alt": ["borg"], "default": ["borgbackup"]}
     provides = ["backup"]
     topology_keys = []
 

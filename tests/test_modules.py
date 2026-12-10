@@ -342,6 +342,92 @@ class StatusCacheTest(unittest.TestCase):
         self.assertEqual(CountingModule.calls, 2)
 
 
+class LiveFindingsTest(unittest.TestCase):
+    """Дефекты, найденные живым прогоном на ALT (docs/live-test-*.md)."""
+
+    def test_raid_health_without_array_is_not_failure(self):
+        # RAID не настроен: пустой /proc/mdstat не должен считаться провалом
+        from modules.raid.module import RaidModule
+
+        results = RaidModule().health()
+        self.assertTrue(all(result.ok is not False for result in results),
+                        [(r.name, r.ok) for r in results])
+
+    def test_haproxy_health_accepts_any_http_response(self):
+        from unittest import mock
+
+        from core.validation_engine import ValidationEngine
+        from urllib.error import HTTPError
+
+        def fake_urlopen(url, timeout=None):  # noqa: ARG001
+            raise HTTPError(url, 404, "Not Found", None, None)
+
+        with mock.patch("core.validation_engine.urllib.request.urlopen", side_effect=fake_urlopen):
+            strict = ValidationEngine().http("http://127.0.0.1:8080/")
+            any_status = ValidationEngine().http("http://127.0.0.1:8080/", accept_any=True)
+        self.assertFalse(strict.ok)
+        self.assertTrue(any_status.ok)
+
+    def test_sshd_service_detected_not_by_package_manager(self):
+        from unittest import mock
+
+        from modules.sshd.module import SshdModule
+
+        # ALT: apt-get есть, но юнит sshd, а не ssh
+        with mock.patch.object(SshdModule, "detect_service", return_value="sshd"):
+            self.assertEqual(SshdModule().service, "sshd")
+        with mock.patch.object(SshdModule, "detect_service", return_value="ssh"):
+            self.assertEqual(SshdModule().service, "ssh")
+
+    def test_zabbix_unit_detected(self):
+        from importlib import import_module
+        from unittest import mock
+
+        module_cls = import_module("modules.zabbix-agent.module").ZabbixAgentModule
+        # ALT: юнит zabbix_agentd, а не zabbix-agent
+        with mock.patch.object(module_cls, "detect_service", return_value="zabbix_agentd"):
+            self.assertEqual(module_cls().service, "zabbix_agentd")
+
+
+class AltPackagesTest(unittest.TestCase):
+    """ALT: apt-get есть, но база RPM и имена пакетов свои."""
+
+    class PackageModule(FakeModule):
+        packages = {"apt": ["deb-name"], "alt": ["alt-name"], "default": ["d"]}
+
+    def _system(self, pm="apt"):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(package_manager=pm)
+
+    def test_alt_uses_alt_names_with_apt(self):
+        from unittest import mock
+
+        module = self.PackageModule("p")
+        with mock.patch("core.system.detect_system", return_value=self._system()), \
+                mock.patch("core.system.is_debian_family", return_value=False):
+            self.assertEqual(module.packages_for(), ["alt-name"])
+
+    def test_debian_uses_apt_names(self):
+        from unittest import mock
+
+        module = self.PackageModule("p")
+        with mock.patch("core.system.detect_system", return_value=self._system()), \
+                mock.patch("core.system.is_debian_family", return_value=True):
+            self.assertEqual(module.packages_for(), ["deb-name"])
+
+    def test_alt_without_alt_key_keeps_apt_names(self):
+        from unittest import mock
+
+        class NoAlt(FakeModule):
+            packages = {"apt": ["deb-name"], "default": ["d"]}
+
+        module = NoAlt("p")
+        with mock.patch("core.system.detect_system", return_value=self._system()), \
+                mock.patch("core.system.is_debian_family", return_value=False):
+            self.assertEqual(module.packages_for(), ["deb-name"])
+
+
 class DependencyTest(unittest.TestCase):
     def test_order_and_resolve(self):
         modules = {

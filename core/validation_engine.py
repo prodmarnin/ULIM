@@ -175,16 +175,27 @@ class ValidationEngine:
             return CheckResult(f"маршрут к {dst}", False, out.stderr.strip())
         return CheckResult(f"маршрут к {dst}", True, out.stdout.strip())
 
-    def http(self, url: str, timeout: float = 5.0) -> CheckResult:
-        try:
-            with urllib.request.urlopen(url, timeout=timeout) as resp:
-                body = resp.read(512)
-                return CheckResult(f"HTTP {url}", 200 <= resp.status < 400,
-                                   f"{resp.status}, {len(body)} байт")
-        except urllib.error.HTTPError as exc:
-            return CheckResult(f"HTTP {url}", False, f"{exc.code} {exc.reason}")
-        except (urllib.error.URLError, OSError) as exc:
-            return CheckResult(f"HTTP {url}", False, str(exc))
+    def http(self, url: str, timeout: float = 5.0, wait: float = 0.0,
+             accept_any: bool = False) -> CheckResult:
+        """Проверить HTTP. accept_any: любой ответ сервера считается успехом.
+
+        wait > 0 повторяет запрос: служба может отвечать 503 сразу после
+        старта (prometheus /-/ready), пока не готова.
+        """
+
+        def attempt() -> CheckResult:
+            try:
+                with urllib.request.urlopen(url, timeout=timeout) as resp:
+                    body = resp.read(512)
+                    ok = accept_any or 200 <= resp.status < 400
+                    return CheckResult(f"HTTP {url}", ok, f"{resp.status}, {len(body)} байт")
+            except urllib.error.HTTPError as exc:
+                # сервер ответил: 404/503 значит «служба жива, но страницы нет»
+                return CheckResult(f"HTTP {url}", accept_any, f"{exc.code} {exc.reason}")
+            except (urllib.error.URLError, OSError) as exc:
+                return CheckResult(f"HTTP {url}", False, str(exc))
+
+        return self._retry(attempt, wait)
 
     def dns(
         self, server: str, name: str, qtype: int = QTYPE_A, allow_nxdomain: bool = False

@@ -88,7 +88,7 @@ class ChronyModule(BaseModule):
         from core.validation_engine import ValidationEngine
 
         validator = ValidationEngine()
-        results = [validator.service("chronyd"), validator.udp_listener(123)]
+        results = [validator.service("chronyd"), validator.udp_listener(123, wait=10)]
         if self.tool("chronyc"):
             out = self.run(["chronyc", "tracking"])
             results.append(CheckResult(

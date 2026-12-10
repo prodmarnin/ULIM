@@ -12,6 +12,8 @@
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 from core.system import run
 from modules.base import BaseModule, CheckResult, CommandAction, ModulePlan
 
@@ -136,11 +138,16 @@ class RaidModule(BaseModule):
         return []
 
     def health(self, plan: ModulePlan | None = None) -> list[CheckResult]:
-        mdstat = __import__("pathlib").Path("/proc/mdstat")
+        mdstat = Path("/proc/mdstat")
         text = mdstat.read_text(encoding="utf-8", errors="replace") if mdstat.exists() else ""
-        results = [CheckResult("/proc/mdstat: массив", "md" in text,
-                               next((line for line in text.splitlines() if line.startswith("md")), "нет массивов"))]
-        if self.tool("mdadm"):
+        arrays = [line for line in text.splitlines() if line.startswith("md")]
+        configured = bool(plan and plan.commands)
+        if not arrays and not configured:
+            # RAID не настраивали и массивов нет: это не провал, проверять нечего
+            return [CheckResult("/proc/mdstat: массив", None, "массивов нет (RAID не настроен)")]
+        results = [CheckResult("/proc/mdstat: массив", bool(arrays),
+                               arrays[0] if arrays else "нет массивов")]
+        if self.tool("mdadm") and arrays:
             out = self.run(["mdadm", "--detail", MD_DEV])
             results.append(CheckResult(f"mdadm --detail {MD_DEV}", out.returncode == 0,
                                        (out.stdout or out.stderr).strip().splitlines()[0] if (out.stdout or out.stderr) else ""))

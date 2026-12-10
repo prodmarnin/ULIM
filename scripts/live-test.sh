@@ -26,6 +26,7 @@ EXCLUDE=${ULIM_EXCLUDE:-}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 STAMP=$(date +%Y%m%d-%H%M)
 REPORT="$ROOT/docs/live-test-$STAMP.md"
+LOG_DIR="$ROOT/docs/live-test-$STAMP"
 
 SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -p "$PORT")
 if [ -n "$KEY" ]; then
@@ -96,12 +97,26 @@ for m in "${MODULES[@]}"; do
         | head -2 | tr '\n' ' ' | cut -c1-160 | sed 's/|/\\|/g') || note=""
     # pipefail: grep без совпадений даёт 1 — это не ошибка, примечание просто пустое
     echo "| $m | $a | $v | $r | $note |" >>"$REPORT"
-    if [ "$a" = FAIL ] || [ "$v" = FAIL ]; then
+    if [ "$a" = FAIL ] || [ "$v" = FAIL ] || [ "$r" = FAIL ]; then
         fails=$((fails + 1))
+        mkdir -p "$LOG_DIR"
+        {
+            echo "## apply (rc=$apply_rc)"
+            echo "$apply_out"
+            echo
+            echo "## verify (rc=$verify_rc)"
+            echo "$verify_out"
+            echo
+            echo "## повторный apply (rc=$again_rc)"
+            echo "$again_out"
+        } >"$LOG_DIR/$m.log"
     fi
 done
 
 echo
 echo "отчёт: $REPORT"
+if [ -d "$LOG_DIR" ]; then
+    echo "логи упавших модулей: $LOG_DIR"
+fi
 echo "с проблемами: $fails"
 [ "$fails" -eq 0 ]

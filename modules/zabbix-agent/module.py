@@ -22,6 +22,11 @@ class ZabbixAgentModule(BaseModule):
         "default": ["zabbix-agent"],
     }
     service = "zabbix-agent"
+
+    def __init__(self):
+        # ALT: zabbix_agentd, Debian: zabbix-agent, часть пакетов: zabbix-agent2
+        self.service = self.detect_service("zabbix-agent", "zabbix_agentd", "zabbix-agent2")
+
     config_paths = [CONFIG]
     ports = [(10050, "tcp")]
     topology_keys = ["ports"]

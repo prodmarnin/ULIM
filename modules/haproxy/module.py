@@ -119,5 +119,7 @@ defaults
         if plan and "frontend_port" in plan.settings:
             port = plan.settings["frontend_port"]
             results.append(validator.tcp_port(port))
-            results.append(validator.http(f"http://127.0.0.1:{port}/"))
+            # 404 от backend по умолчанию — нормальный ответ HAProxy:
+            # проверяем, что фронтенд отвечает, а не что есть страница
+            results.append(validator.http(f"http://127.0.0.1:{port}/", accept_any=True))
         return results

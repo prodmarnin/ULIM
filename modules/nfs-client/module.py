@@ -20,7 +20,8 @@ class NfsClientModule(BaseModule):
     id = "nfs-client"
     title = "NFS-клиент"
     description = "Монтирование каталога по NFS"
-    packages = {"dnf": ["nfs-utils"], "apt": ["nfs-common"], "default": ["nfs-utils"]}
+    packages = {"dnf": ["nfs-utils"], "apt": ["nfs-common"],
+                "alt": ["nfs-utils"], "default": ["nfs-utils"]}
     provides = ["files-client"]
     topology_keys = ["subnets"]
 

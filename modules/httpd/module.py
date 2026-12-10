@@ -10,7 +10,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from core.system import detect_system
 from core.topology import Conflict
 from modules.base import BaseModule, CheckResult, CommandAction, FileChange, ModulePlan
 
@@ -27,12 +26,12 @@ class HttpdModule(BaseModule):
     topology_keys = ["ports", "subnets"]
 
     def __init__(self):
-        self.pm = detect_system().package_manager
-        if self.pm == "apt":
-            self.service = "apache2"
+        # имя юнита и каталог конфигов зависят от дистрибутива, а не от
+        # менеджера пакетов: в ALT тоже apt-get, но httpd и /etc/httpd
+        self.service = self.detect_service("httpd", "apache2")
+        if self.service == "apache2":
             self.config_paths = ["/etc/apache2/conf-available/ulim.conf"]
         else:
-            self.service = "httpd"
             self.config_paths = ["/etc/httpd/conf.d/ulim-httpd.conf"]
 
     @property
@@ -53,7 +52,7 @@ class HttpdModule(BaseModule):
                     "/var/www/html")
         plan.settings["root"] = root
         plan.notes.append(f"Сайт: http://{plan.settings['server_name']}/ (root {root})")
-        if self.pm == "apt":
+        if self.service == "apache2":
             plan.commands.append(CommandAction(
                 "включить конфигурацию Apache", ["a2enconf", "ulim"],
                 rollback_argv=["a2disconf", "ulim"],

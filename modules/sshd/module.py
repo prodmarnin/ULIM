@@ -11,7 +11,6 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
-from core.system import detect_system
 from modules.base import BaseModule, CheckResult, FileChange, ModulePlan, read_text
 
 CONFIG = "/etc/ssh/sshd_config.d/ulim.conf"
@@ -29,7 +28,8 @@ class SshdModule(BaseModule):
     topology_keys = ["ports"]
 
     def __init__(self):
-        self.service = "ssh" if detect_system().package_manager == "apt" else "sshd"
+        # ALT: apt-get есть, но юнит sshd (как в Fedora); в Debian/Ubuntu — ssh
+        self.service = self.detect_service("sshd", "ssh")
 
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
         plan = ModulePlan(self.id, self.title)

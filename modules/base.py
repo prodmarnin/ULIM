@@ -186,8 +186,16 @@ class BaseModule:
     consumes_planned_ports: bool = False
 
     def packages_for(self, pm: str | None = None) -> list[str]:
+        from core.system import detect_system, is_debian_family
+
         pm = pm or detect_system().package_manager
-        return list(self.packages.get(pm) or self.packages.get("default") or [])
+        names = self.packages.get(pm)
+        if pm == "apt" and not is_debian_family():
+            # ALT Linux: apt-get есть, но база пакетов RPM и имена свои
+            # (bind вместо bind9, dhcp-server вместо isc-dhcp-server).
+            # Ключ «alt» переопределяет точечно, остальное остаётся как в apt.
+            names = self.packages.get("alt") or names
+        return list(names or self.packages.get("default") or [])
 
     # -- состояние ---------------------------------------------------
     # Кэш статуса: TUI перерисовывает списки на каждое нажатие клавиши, а

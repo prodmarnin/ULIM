@@ -26,7 +26,8 @@ class NfsServerModule(BaseModule):
     id = "nfs-server"
     title = "NFS-сервер"
     description = "Экспорт каталога по NFS"
-    packages = {"dnf": ["nfs-utils"], "apt": ["nfs-kernel-server"], "default": ["nfs-utils"]}
+    packages = {"dnf": ["nfs-utils"], "apt": ["nfs-kernel-server"],
+                "alt": ["nfs-server", "nfs-utils"], "default": ["nfs-utils"]}
     service = "nfs-server"
     provides = ["files"]
     ports = [(2049, "tcp"), (2049, "udp"), (111, "tcp"), (111, "udp")]

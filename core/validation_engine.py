@@ -126,20 +126,41 @@ class ValidationEngine:
         state = out.stdout.strip() or out.stderr.strip() or "unknown"
         return CheckResult(f"служба {unit}", out.returncode == 0 and state == "active", state)
 
-    def tcp_port(self, port: int, host: str = "127.0.0.1", timeout: float = 2.0) -> CheckResult:
-        try:
-            with socket.create_connection((host, port), timeout=timeout):
-                return CheckResult(f"tcp/{port} на {host}", True, "соединение установлено")
-        except OSError as exc:
-            return CheckResult(f"tcp/{port} на {host}", False, str(exc))
+    def _retry(self, attempt, wait: float, delay: float = 0.25) -> CheckResult:
+        """Повторять проверку до успеха или истечения wait секунд.
 
-    def udp_listener(self, port: int) -> CheckResult:
-        out = run(["ss", "-H", "-ulpn"], timeout=5)
-        for line in out.stdout.splitlines():
-            parts = line.split()
-            if len(parts) >= 5 and parts[0] == "udp" and parts[4].rsplit(":", 1)[-1] == str(port):
-                return CheckResult(f"udp/{port} слушается", True, line.strip())
-        return CheckResult(f"udp/{port} слушается", False, "нет слушающего сокета")
+        Служба после restart открывает сокет не мгновенно (chronyd на ALT
+        слушает udp/123 через несколько секунд), поэтому одиночная проверка
+        сразу после перезапуска давала ложный провал и откат транзакции.
+        """
+        deadline = time.monotonic() + wait
+        result = attempt()
+        while not result.ok and time.monotonic() < deadline:
+            time.sleep(delay)
+            result = attempt()
+        return result
+
+    def tcp_port(self, port: int, host: str = "127.0.0.1", timeout: float = 2.0,
+                 wait: float = 2.5) -> CheckResult:
+        def attempt() -> CheckResult:
+            try:
+                with socket.create_connection((host, port), timeout=timeout):
+                    return CheckResult(f"tcp/{port} на {host}", True, "соединение установлено")
+            except OSError as exc:
+                return CheckResult(f"tcp/{port} на {host}", False, str(exc))
+
+        return self._retry(attempt, wait)
+
+    def udp_listener(self, port: int, wait: float = 2.5) -> CheckResult:
+        def attempt() -> CheckResult:
+            out = run(["ss", "-H", "-ulpn"], timeout=5)
+            for line in out.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 5 and parts[0] == "udp" and parts[4].rsplit(":", 1)[-1] == str(port):
+                    return CheckResult(f"udp/{port} слушается", True, line.strip())
+            return CheckResult(f"udp/{port} слушается", False, "нет слушающего сокета")
+
+        return self._retry(attempt, wait)
 
     def ping(self, host: str, count: int = 1, timeout: float = 3.0) -> CheckResult:
         if not which("ping"):

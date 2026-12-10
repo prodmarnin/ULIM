@@ -3,9 +3,12 @@
 План строится на фактах:
   * порт SSH берётся из реального слушателя sshd (не хардкод 22);
   * если sshd не запущен, jail всё равно можно поставить, но будет предупреждение;
-  * backend systemd используется, если journald доступен.
+  * backend не задаётся: auto сам выберет journald или файл (python-модуль
+    systemd есть не везде: в ALT его нет, и backend=systemd роняет службу).
 """
 from __future__ import annotations
+
+from pathlib import Path
 
 from modules.base import BaseModule, CheckResult, FileChange, ModulePlan
 
@@ -17,7 +20,11 @@ class Fail2banModule(BaseModule):
     id = "fail2ban"
     title = "fail2ban"
     description = "Защита от перебора паролей (SSH)"
-    packages = {"dnf": ["fail2ban"], "apt": ["fail2ban"], "default": ["fail2ban"]}
+    packages = {
+        "dnf": ["fail2ban"], "apt": ["fail2ban"],
+        # ALT пишет авторизацию в journald: backend=systemd требует python-модуль
+        "alt": ["fail2ban", "python3-module-systemd"], "default": ["fail2ban"],
+    }
     service = "fail2ban"
     config_paths = [CONFIG]
     provides = ["ids"]
@@ -27,7 +34,10 @@ class Fail2banModule(BaseModule):
         plan = ModulePlan(self.id, self.title)
         ssh_port = view.ssh_port()
         plan.settings["ssh_port"] = ssh_port
-        plan.settings["backend"] = "systemd"
+        # backend auto ищет файловый лог; если их нет (ALT: только journald),
+        # нужен backend systemd
+        if not any(Path(path).is_file() for path in ("/var/log/secure", "/var/log/auth.log")):
+            plan.settings["backend"] = "systemd"
         plan.notes.append(f"SSH-порт для jail: {ssh_port} (из реального слушателя)")
         if not view.service_active("sshd"):
             plan.warnings.append("sshd не запущен: jail sshd будет ждать появления службы")
@@ -43,12 +53,11 @@ class Fail2banModule(BaseModule):
 bantime  = 600
 findtime = 600
 maxretry = 3
-backend  = {s['backend']}
 
 [sshd]
 enabled = true
 port    = {s['ssh_port']}
-"""
+""" + ("backend = " + s["backend"] + "\n" if s.get("backend") else "")
         return [FileChange(path=CONFIG, content=content, reason="jail sshd для fail2ban")]
 
     def validate_static(self, files: list[FileChange]) -> list[CheckResult]:

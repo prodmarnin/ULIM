@@ -92,11 +92,16 @@ class WireguardModule(BaseModule):
     title = "WireGuard"
     description = "VPN-сервер WireGuard"
     packages = {"dnf": ["wireguard-tools"], "apt": ["wireguard-tools"], "default": ["wireguard-tools"]}
-    service = f"wg-quick@{IFACE}"
     config_paths = [SERVER_CONF]
     provides = ["vpn"]
     ports: list[tuple[int, str]] = []
     topology_keys = ["subnets", "ports"]
+
+    def __init__(self):
+        # в ALT wireguard-tools без wg-quick (только wg): тогда поднимаем
+        # интерфейс своей unit-файлом
+        self.has_wg_quick = bool(self.tool("wg-quick"))
+        self.service = f"wg-quick@{IFACE}" if self.has_wg_quick else "ulim-wireguard"
 
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
         plan = ModulePlan(self.id, self.title)
@@ -188,10 +193,57 @@ Endpoint = {endpoint}
 AllowedIPs = {subnet}
 PersistentKeepalive = 25
 """
-        return [
+        files = [
             FileChange(path=SERVER_CONF, content=server, mode=0o600, reason="конфиг сервера WireGuard"),
             FileChange(path=str(WG_DIR / "clients" / f"{client_name}.conf"), content=client,
                        mode=0o600, reason="конфиг клиента WireGuard"),
+        ]
+        if not self.has_wg_quick:
+            files.extend(self._own_unit(IFACE))
+        return files
+
+    @staticmethod
+    def _own_unit(iface: str) -> list[FileChange]:
+        """Unit и скрипт поднятия интерфейса без wg-quick (ALT)."""
+        script_path = f"/etc/wireguard/{iface}-up.sh"
+        script = f"""#!/bin/sh
+# Управляется ULIM (linux-infra-manager). Не редактировать вручную.
+set -e
+CONF=/etc/wireguard/{iface}.conf
+case "$1" in
+up)
+    ip link show {iface} >/dev/null 2>&1 || ip link add {iface} type wireguard
+    # Address - расширение wg-quick: wg setconf его не понимает
+    grep -v '^Address' "$CONF" | wg setconf {iface} /dev/stdin
+    for addr in $(sed -n 's/^Address *= *//p' "$CONF"); do
+        ip addr add "$addr" dev {iface} 2>/dev/null || true
+    done
+    ip link set {iface} up
+    ;;
+down)
+    ip link del {iface} 2>/dev/null || true
+    ;;
+esac
+"""
+        unit = f"""[Unit]
+Description=ULIM WireGuard {iface} (без wg-quick)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart={script_path} up
+ExecStop={script_path} down
+
+[Install]
+WantedBy=multi-user.target
+"""
+        return [
+            FileChange(path=script_path, content=script, mode=0o700,
+                       reason="скрипт поднятия WireGuard без wg-quick"),
+            FileChange(path="/etc/systemd/system/ulim-wireguard.service", content=unit,
+                       reason="unit WireGuard для ALT без wg-quick"),
         ]
 
     def prepare_apply(self, plan: ModulePlan) -> list[FileChange]:
@@ -214,7 +266,8 @@ PersistentKeepalive = 25
     def validate_static(self, files: list[FileChange]) -> list[CheckResult]:
         wg_quick = self.tool("wg-quick")
         if not wg_quick:
-            return [CheckResult("wg-quick strip", None, "wireguard-tools не установлен")]
+            return [CheckResult("wg-quick strip", None,
+                                "wg-quick нет (ALT): конфиг проверится при запуске unit")]
         conf = next((f for f in files if f.path == SERVER_CONF), None)
         if conf is None:
             return []
@@ -231,7 +284,7 @@ PersistentKeepalive = 25
         from core.validation_engine import ValidationEngine
 
         validator = ValidationEngine()
-        results = [validator.service(f"wg-quick@{IFACE}")]
+        results = [validator.service(self.service)]
         if self.tool("wg"):
             out = self.run(["wg", "show", IFACE])
             results.append(CheckResult(f"wg show {IFACE}", out.returncode == 0,

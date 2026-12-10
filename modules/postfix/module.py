@@ -8,8 +8,11 @@
 """
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
 from core.system import run
-from modules.base import BaseModule, CheckResult, CommandAction, ModulePlan
+from modules.base import BaseModule, CheckResult, CommandAction, FileChange, ModulePlan, read_text
 
 
 class PostfixModule(BaseModule):
@@ -71,7 +74,20 @@ class PostfixModule(BaseModule):
         return plan
 
     def render(self, plan: ModulePlan) -> list:
-        return []  # main.cf правится postconf (команды с откатом)
+        # main.cf правится postconf (команды с откатом). Но master.cf в ALT
+        # содержит закомментированный «smtp inet»: master не слушает tcp/25,
+        # пока строку не включить. Пишем файл через транзакцию (бэкап/откат).
+        master = Path("/etc/postfix/master.cf")
+        if not master.is_file():
+            return []
+        text = read_text(master)
+        if re.search(r"^smtp\s+inet\b", text, re.MULTILINE):
+            return []
+        fixed = re.sub(r"^#smtp(\s+)inet\b", r"smtp\1inet", text, flags=re.MULTILINE)
+        if fixed == text:
+            return []
+        return [FileChange(path=str(master), content=fixed,
+                           reason="включить сетевой приём smtp (master.cf)")]
 
     def validate_static(self, files: list) -> list[CheckResult]:
         binary = self.tool("postfix")

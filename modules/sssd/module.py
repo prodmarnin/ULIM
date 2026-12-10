@@ -9,6 +9,8 @@
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 from modules.base import BaseModule, CheckResult, FileChange, ModulePlan, merge_managed_block, read_text
 
 CONFIG = "/etc/sssd/sssd.conf"
@@ -83,7 +85,15 @@ domains = {s['domain']}
         validator = ValidationEngine()
         results = [validator.service("sssd")]
         if self.tool("getent") and plan and plan.settings.get("domain"):
-            out = self.run(["getent", "passwd", "administrator@" + plan.settings["domain"]], timeout=15)
-            results.append(CheckResult("getent доменного пользователя", out.returncode == 0,
-                                       out.stdout.strip()[:200] or out.stderr.strip()[:200]))
+            if not Path("/etc/krb5.keytab").exists():
+                # без вступления в домен (keytab) запрос пользователя бессмыслен:
+                # это не провал настройки SSSD, а шаг вне ULIM
+                results.append(CheckResult(
+                    "getent доменного пользователя", None,
+                    "нет /etc/krb5.keytab: сначала вступите в домен (realm join / net ads join)",
+                ))
+            else:
+                out = self.run(["getent", "passwd", "administrator@" + plan.settings["domain"]], timeout=15)
+                results.append(CheckResult("getent доменного пользователя", out.returncode == 0,
+                                           out.stdout.strip()[:200] or out.stderr.strip()[:200]))
         return results

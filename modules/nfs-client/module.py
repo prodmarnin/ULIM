@@ -6,7 +6,7 @@
 """
 from __future__ import annotations
 
-from modules.base import BaseModule, CheckResult, FileChange, ModulePlan
+from modules.base import BaseModule, CheckResult, CommandAction, FileChange, ModulePlan
 
 HEADER = "# Управляется ULIM (linux-infra-manager). Не редактировать вручную.\n"
 
@@ -36,6 +36,10 @@ class NfsClientModule(BaseModule):
         networks = [str(net) for net in view.used_networks() if net.version == 4]
         plan.notes.append("Локальные сети: " + (", ".join(networks) or "нет"))
         plan.notes.append("Монтирование выполняется systemd-юнитом mnt-nfs.mount")
+        # точка монтирования должна существовать до запуска .mount
+        plan.commands.append(CommandAction(
+            "создать точку монтирования /mnt/nfs", ["mkdir", "-p", "/mnt/nfs"],
+        ))
         return plan
 
     def render(self, plan: ModulePlan) -> list[FileChange]:

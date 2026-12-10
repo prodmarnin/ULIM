@@ -428,6 +428,55 @@ class AltPackagesTest(unittest.TestCase):
             self.assertEqual(module.packages_for(), ["deb-name"])
 
 
+    def test_wireguard_own_unit_without_wg_quick(self):
+        # ALT: wireguard-tools без wg-quick - поднимаем интерфейс своей unit
+        from unittest import mock
+
+        from modules.base import ModulePlan
+        from modules.wireguard.module import WireguardModule
+
+        def fake_tool(name):
+            return None if name == "wg-quick" else f"/usr/bin/{name}"
+
+        with mock.patch.object(WireguardModule, "tool", side_effect=fake_tool):
+            module = WireguardModule()
+        self.assertEqual(module.service, "ulim-wireguard")
+        plan = ModulePlan("wireguard", "WireGuard")
+        plan.settings.update({
+            "interface": "ulim0", "subnet": "10.66.0.0/24",
+            "server_ip": "10.66.0.1", "client_ip": "10.66.0.2",
+            "listen_port": 51820, "endpoint": "", "hostname": "host",
+            "server_private": "a", "server_public": "b",
+            "client_private": "c", "client_public": "d",
+        })
+        paths = [change.path for change in module.render(plan)]
+        self.assertIn("/etc/systemd/system/ulim-wireguard.service", paths)
+        self.assertIn("/etc/wireguard/ulim0-up.sh", paths)
+
+
+    def test_keepalived_comments_dead_foreign_instance(self):
+        from modules.keepalived.module import comment_dead_instances
+
+        text = """global_defs {
+   router_id LVS_DEVEL
+}
+vrrp_instance VI_1 {
+    state MASTER
+    interface eth0
+    virtual_router_id 51
+}
+vrrp_instance LIVE {
+    state BACKUP
+    interface enp0s8
+}
+"""
+        cleaned = comment_dead_instances(text, {"eth0"})
+        self.assertNotIn("\ninterface eth0", cleaned)
+        self.assertIn("#     interface eth0", cleaned)
+        self.assertIn("interface enp0s8", cleaned)
+        self.assertIn("global_defs {", cleaned)
+
+
 class DependencyTest(unittest.TestCase):
     def test_order_and_resolve(self):
         modules = {

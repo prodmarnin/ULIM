@@ -11,10 +11,46 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import time
 
 from modules.base import BaseModule, CheckResult, FileChange, ModulePlan, merge_managed_block, read_text
 
 CONFIG = "/etc/keepalived/keepalived.conf"
+def comment_dead_instances(text: str, missing: set[str]) -> str:
+    """Закомментировать vrrp_instance с интерфейсами, которых нет в системе.
+
+    Дистрибутивы кладут в keepalived.conf образец (ALT: VI_1 на eth0), из-за
+    которого служба не запускается вообще. Такой блок мёртвый: комментируем
+    с пометкой ULIM, настоящие блоки не трогаем.
+    """
+    lines = text.splitlines()
+    result: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if not re.match(r"\s*vrrp_instance\s+\S+\s*\{", line):
+            result.append(line)
+            i += 1
+            continue
+        depth = line.count("{") - line.count("}")
+        block = [line]
+        j = i + 1
+        while j < len(lines) and depth > 0:
+            depth += lines[j].count("{") - lines[j].count("}")
+            block.append(lines[j])
+            j += 1
+        ifaces = {found for item in block
+                  for found in re.findall(r"^\s*interface\s+(\S+)", item)}
+        dead = ifaces & missing
+        if dead:
+            result.append(f"# ULIM: блок отключён - интерфейса {', '.join(sorted(dead))} нет")
+            result.extend("# " + item for item in block)
+        else:
+            result.extend(block)
+        i = j
+    return "\n".join(result) + ("\n" if text.endswith("\n") else "")
+
+
 HEADER = "# Управляется ULIM (linux-infra-manager). Не редактировать вручную.\n"
 
 
@@ -70,12 +106,14 @@ class KeepalivedModule(BaseModule):
         plan.notes.append(f"virtual_router_id {plan.settings['router_id']}: одинаковый на всех узлах с этим VIP")
         plan.notes.append("На втором узле: state BACKUP, priority меньше 100")
         existing = read_text(CONFIG)
-        for name in re.findall(r"^\s*interface\s+(\S+)", existing, re.MULTILINE):
-            if name not in view.snapshot.interfaces:
-                plan.warnings.append(
-                    f"в существующем {CONFIG} указан interface {name}, которого нет в системе: "
-                    "keepalived не запустится, пока эта строка там"
-                )
+        dead = sorted({name for name in re.findall(r"^\s*interface\s+(\S+)", existing, re.MULTILINE)
+                       if name not in view.snapshot.interfaces})
+        if dead:
+            plan.settings["foreign_ifaces"] = dead
+            plan.warnings.append(
+                f"в существующем {CONFIG} есть блоки с несуществующими интерфейсами "
+                f"({', '.join(dead)}): они будут закомментированы, иначе служба не запустится"
+            )
         plan.service_actions = ["enable", "restart"]
         return plan
 
@@ -93,7 +131,10 @@ class KeepalivedModule(BaseModule):
         {s['vip']}/{s['prefix']}
     }}
 }}"""
-        content = merge_managed_block(read_text(CONFIG), self.id, block)
+        original = read_text(CONFIG)
+        if s.get("foreign_ifaces"):
+            original = comment_dead_instances(original, set(s["foreign_ifaces"]))
+        content = merge_managed_block(original, self.id, block)
         return [FileChange(path=CONFIG, content=content, mode=0o600, reason="VRRP-инстанс ULIM")]
 
     def validate_static(self, files: list[FileChange]) -> list[CheckResult]:
@@ -134,7 +175,13 @@ class KeepalivedModule(BaseModule):
         validator = ValidationEngine()
         results = [validator.service("keepalived")]
         if plan and plan.settings.get("vip"):
-            out = self.run(["ip", "addr", "show", "dev", plan.settings["interface"]])
+            # BACKUP становится MASTER через несколько секунд (3×advert_int)
+            out = None
+            for _ in range(12):
+                out = self.run(["ip", "addr", "show", "dev", plan.settings["interface"]])
+                if plan.settings["vip"] in out.stdout:
+                    break
+                time.sleep(1)
             results.append(CheckResult(
                 f"VIP {plan.settings['vip']}", plan.settings["vip"] in out.stdout,
                 "назначен" if plan.settings["vip"] in out.stdout else "не назначен",

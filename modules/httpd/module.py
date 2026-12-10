@@ -20,7 +20,7 @@ class HttpdModule(BaseModule):
     id = "httpd"
     title = "Apache httpd"
     description = "Веб-сервер Apache"
-    packages = {"dnf": ["httpd"], "apt": ["apache2"], "default": ["httpd"]}
+    packages = {"dnf": ["httpd"], "apt": ["apache2"], "alt": ["apache2"], "default": ["httpd"]}
     provides = ["http"]
     ports = [(80, "tcp")]
     topology_keys = ["ports", "subnets"]
@@ -38,10 +38,22 @@ class HttpdModule(BaseModule):
     def conf_path(self) -> str:
         return self.config_paths[0]
 
+    def prepare_apply(self, plan: ModulePlan) -> list[FileChange]:
+        # юнит и каталог конфигов появляются только после установки пакета
+        # (ALT: пакет apache2, юнит httpd2.service)
+        self.service = self.detect_service("httpd", "httpd2", "apache2")
+        if self.service == "apache2":
+            self.config_paths = ["/etc/apache2/conf-available/ulim.conf"]
+        else:
+            self.config_paths = ["/etc/httpd/conf.d/ulim-httpd.conf"]
+        return super().prepare_apply(plan)
+
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
         plan = ModulePlan(self.id, self.title)
         owner = view.port_owner(80, "tcp")
         if owner and owner not in ("httpd", "apache2"):
+            # Apache слушает 80 из дистрибутивного ports.conf: другой порт
+            # невозможен без правки чужого конфига - честный критический конфликт
             plan.conflicts.append(Conflict(
                 "port-conflict", "critical",
                 f"tcp/80 занят ({owner}): Apache не сможет слушать 80",

@@ -15,6 +15,10 @@
 #   ULIM_REMOTE_DIR  каталог проекта на машине (/tmp/ulim-live)
 #   ULIM_TIMEOUT     таймаут одного шага в секундах (600)
 #   ULIM_EXCLUDE     модули через запятую, которые пропустить
+#   ULIM_EXTRA_ARGS  дополнительные аргументы для модуля, формат
+#                    "модуль:аргументы" (например
+#                    "nfs-client:--set nfs-client:server=127.0.0.1").
+#                    Пароли сюда не пишите в файл — только через окружение.
 set -euo pipefail
 
 HOST=${ULIM_HOST:?задайте ULIM_HOST=user@адрес}
@@ -23,6 +27,7 @@ KEY=${ULIM_KEY:-}
 REMOTE_DIR=${ULIM_REMOTE_DIR:-/tmp/ulim-live}
 STEP_TIMEOUT=${ULIM_TIMEOUT:-600}
 EXCLUDE=${ULIM_EXCLUDE:-}
+EXTRA_ARGS=${ULIM_EXTRA_ARGS:-}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 STAMP=$(date +%Y%m%d-%H%M)
 REPORT="$ROOT/docs/live-test-$STAMP.md"
@@ -80,8 +85,12 @@ for m in "${MODULES[@]}"; do
         continue
     fi
     echo "=== $m"
+    extra=""
+    case "$EXTRA_ARGS" in
+        "$m:"*) extra=${EXTRA_ARGS#"$m:"} ;;
+    esac
     apply_rc=0
-    apply_out=$(step "cd '$REMOTE_DIR' && ./bin/ulim apply '$m' --yes" 2>&1) || apply_rc=$?
+    apply_out=$(step "cd '$REMOTE_DIR' && ./bin/ulim apply '$m' --yes $extra" 2>&1) || apply_rc=$?
     a=$(verdict "$apply_rc" "$apply_out")
     verify_rc=0
     verify_out=$(step "cd '$REMOTE_DIR' && ./bin/ulim verify '$m'" 2>&1) || verify_rc=$?

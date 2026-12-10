@@ -85,6 +85,10 @@ class SambaDcModule(BaseModule):
             return []
         commands: list[CommandAction] = []
         conf = Path(CONFIG)
+        if Path("/var/lib/samba/private/sam.ldb").exists():
+            # домен уже создан: повторный provision разрушил бы его
+            plan.notes.append("Домен уже существует (sam.ldb): provision пропущен")
+            return []
         if conf.is_file() and conf.stat().st_size > 0:
             # provision не перезаписывает чужой smb.conf (server role=auto),
             # а падает: убираем его с возможностью отката
@@ -117,7 +121,9 @@ class SambaDcModule(BaseModule):
         from core.validation_engine import ValidationEngine
 
         validator = ValidationEngine()
-        results = [validator.service(self.service or "samba"), validator.tcp_port(389)]
+        # samba поднимает LDAP позже остальных своих служб
+        results = [validator.service(self.service or "samba", wait=15),
+                   validator.tcp_port(389, wait=30)]
         tool = self.tool("samba-tool") or self.tool("samba-tool-plus")
         if tool:
             out = self.run([tool, "domain", "level", "show"], timeout=20)

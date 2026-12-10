@@ -190,7 +190,9 @@ class BindModule(BaseModule):
         validator = ValidationEngine()
         results = [validator.service(self.service), validator.udp_listener(53)]
         if plan and plan.settings.get("address"):
-            # сама зона может не иметь A-записи: проверяем ns1.<зона> (она есть)
+            # named в ALT по умолчанию слушает только 127.0.0.1: спрашиваем его,
+            # а не LAN-адрес (там ответит кто угодно другой, напр. dnsmasq).
+            # Сама зона может не иметь A-записи: проверяем ns1.<зона>.
             zone = plan.settings.get("zone", "lan")
-            results.append(validator.dns(plan.settings["address"], f"ns1.{zone}"))
+            results.append(validator.dns("127.0.0.1", f"ns1.{zone}"))
         return results

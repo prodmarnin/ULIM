@@ -120,7 +120,10 @@ skip-name-resolve
             port = int((plan.settings.get("port") if plan else 0) or 3306)
         except (TypeError, ValueError):
             port = 3306
-        results = [validator.service(self.service or "mariadb"), validator.tcp_port(port, bind)]
+        # первый запуск инициализирует datadir: порт может открыться через
+        # десятки секунд после «служба активна», поэтому ждём дольше обычного
+        results = [validator.service(self.service or "mariadb", wait=15),
+                   validator.tcp_port(port, bind, wait=15)]
         admin = self.tool("mariadb-admin") or self.tool("mysqladmin")
         if admin:
             out = self.run([admin, "ping"], timeout=15)

@@ -188,7 +188,7 @@ class BindModule(BaseModule):
         from core.validation_engine import ValidationEngine
 
         validator = ValidationEngine()
-        results = [validator.service("named"), validator.udp_listener(53)]
+        results = [validator.service(self.service), validator.udp_listener(53)]
         if plan and plan.settings.get("address"):
             results.append(validator.dns(plan.settings["address"], plan.settings.get("zone", "lan")))
         return results

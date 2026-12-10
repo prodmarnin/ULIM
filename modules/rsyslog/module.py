@@ -77,3 +77,9 @@ $template UlRemote,"/var/log/remote/%HOSTNAME%/%PROGRAMNAME%.log"
             validator.udp_listener(514),
             CheckResult("каталог логов", Path("/var/log/remote").is_dir(), "/var/log/remote"),
         ]
+
+    def prepare_apply(self, plan: ModulePlan) -> list[FileChange]:
+        # каталог для логов удалённых хостов должен существовать до проверки
+        plan.commands.append(CommandAction("создать каталог /var/log/remote",
+                                           ["mkdir", "-p", "/var/log/remote"]))
+        return super().prepare_apply(plan)

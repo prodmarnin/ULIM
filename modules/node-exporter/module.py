@@ -53,8 +53,9 @@ class NodeExporterModule(BaseModule):
             import urllib.request
 
             with urllib.request.urlopen("http://127.0.0.1:9100/metrics", timeout=5) as resp:
-                text = resp.read(2048).decode("utf-8", "replace")
-            results.append(CheckResult("метрики отдаются", "node_" in text,
+                text = resp.read(65536).decode("utf-8", "replace")
+            # в начале обычно go_/process_ метрики: node_ может быть дальше
+            results.append(CheckResult("метрики отдаются", "# HELP" in text and "node_" in text,
                                        f"{len(text)} байт прочитано"))
         except OSError as exc:
             results.append(CheckResult("метрики отдаются", False, str(exc)))

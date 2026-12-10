@@ -45,8 +45,10 @@ class TftpModule(BaseModule):
         return plan
 
     def render(self, plan: ModulePlan) -> list[FileChange]:
+        from core.system import is_debian_family
+
         s = plan.settings
-        if self.pm != "apt":
+        if not is_debian_family():
             return []  # каталог задан в unit-файле tftp.service
         content = HEADER + f"""TFTP_USERNAME="tftp"
 TFTP_DIRECTORY="{s['root']}"

@@ -89,7 +89,13 @@ skip-name-resolve
         argv = [binary, f"--defaults-file={tmp}", "--validate-config"]
         if os.geteuid() == 0:
             # mariadbd отказывается validating от root без явного пользователя
-            argv.append("--user=mysql" if self.tool("mysql") else "--user=root")
+            import pwd
+
+            try:
+                pwd.getpwnam("mysql")
+                argv.append("--user=mysql")
+            except KeyError:
+                argv.append("--user=root")
         try:
             out = self.run(argv)
         finally:

@@ -48,6 +48,43 @@ def make_changeset(module: DeployModule, path: Path, content: str) -> ChangeSet:
     return ChangeSet(module=module, plan=plan, files=files, commands=[])
 
 
+class ServiceEnableFallbackTest(unittest.TestCase):
+    """SysV-службы ALT не включаются через systemctl: запускаем через start."""
+
+    def test_sysv_service_started_when_enable_fails(self):
+        import subprocess
+
+        from core.configuration_engine import ChangeSet
+        from modules.base import ModulePlan
+
+        module = DeployModule("svc")
+        module.service = "keepalived"
+        plan = ModulePlan(module_id="svc", title="svc")
+        changeset = ChangeSet(module=module, plan=plan, files=[], commands=[])
+        calls: list[list[str]] = []
+
+        def fake_run(argv, timeout=None, **kw):  # noqa: ARG001
+            calls.append(list(argv))
+            if argv[:3] == ["systemctl", "enable", "--now"]:
+                return subprocess.CompletedProcess(argv, 1, "", "Failed to enable unit: SysV")
+            if argv[:2] == ["systemctl", "is-active"]:
+                return subprocess.CompletedProcess(argv, 0, "active\n", "")
+            if argv[:2] == ["systemctl", "is-enabled"]:
+                return subprocess.CompletedProcess(argv, 1, "disabled\n", "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch("core.deployment_engine.run", side_effect=fake_run), \
+                patch("core.deployment_engine.is_root", return_value=True):
+            engine = DeploymentEngine(
+                BackupManager(root=Path(tmp) / "backups", stamp="t"),
+                ValidationEngine(), None, dry_run=False,
+            )
+            result = engine.apply([changeset], confirm=lambda text: True)
+        self.assertTrue(result.ok, result.messages)
+        self.assertTrue(any(argv[:2] == ["systemctl", "start"] for argv in calls))
+
+
 class DeploymentTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

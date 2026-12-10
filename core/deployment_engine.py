@@ -197,14 +197,25 @@ class DeploymentEngine:
                 else:
                     out = run(["systemctl", "enable", "--now", unit], timeout=120)
                     if out.returncode != 0:
-                        result.steps.append(Step(mid, "service", unit, False,
-                                                 (out.stdout + out.stderr).strip()[:500]))
-                        raise _TransactionError(f"{mid}: служба {unit} не запустилась")
-                    # перезапуск имеет смысл только когда конфиг/команды менялись
-                    if was_active and (wrote_any or commands_ran):
-                        run(["systemctl", "restart", unit], timeout=120)
-                    self._journal_services.append((unit, was_active, not enabled))
-                    result.steps.append(Step(mid, "service", unit, True, "active"))
+                        # SysV-службы в части дистрибутивов (ALT) не включаются
+                        # через systemctl: запускаем через start и честно
+                        # сообщаем, что автозапуск не включён.
+                        start = run(["systemctl", "start", unit], timeout=120)
+                        if start.returncode == 0:
+                            result.steps.append(Step(
+                                mid, "service", unit, True,
+                                "запущена; автозапуск не включён (SysV)"))
+                            self._journal_services.append((unit, was_active, False))
+                        else:
+                            result.steps.append(Step(mid, "service", unit, False,
+                                                     (start.stdout + start.stderr).strip()[:500]))
+                            raise _TransactionError(f"{mid}: служба {unit} не запустилась")
+                    else:
+                        # перезапуск имеет смысл только когда конфиг/команды менялись
+                        if was_active and (wrote_any or commands_ran):
+                            run(["systemctl", "restart", unit], timeout=120)
+                        self._journal_services.append((unit, was_active, not enabled))
+                        result.steps.append(Step(mid, "service", unit, True, "active"))
 
         # 7. проверки после применения
         if not self.dry_run:

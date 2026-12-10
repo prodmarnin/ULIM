@@ -113,6 +113,16 @@ skip-name-resolve
             port = int((plan.settings.get("port") if plan else 0) or 3306)
         except (TypeError, ValueError):
             port = 3306
+        if plan is None:
+            # без плана адрес неизвестен: конфиг мог привязать базу к LAN-адресу.
+            # Берём адрес реального слушателя из ss, иначе 127.0.0.1.
+            out = self.run(["ss", "-ltnp"])
+            for line in out.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 4 and ("mariadbd" in line or "mysqld" in line) \
+                        and parts[3].rsplit(":", 1)[-1] == str(port):
+                    bind = parts[3].rsplit(":", 1)[0]
+                    break
         # первый запуск инициализирует datadir: порт может открыться через
         # десятки секунд после «служба активна», поэтому ждём дольше обычного
         results = [validator.service(self.service or "mariadb", wait=15),

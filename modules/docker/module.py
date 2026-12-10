@@ -20,7 +20,7 @@ class DockerModule(BaseModule):
     description = "Контейнерный движок"
     packages = {"dnf": ["moby-engine"], "apt": ["docker.io"],
                 # ALT: демона docker нет; docker CLI работает через podman
-                "alt": ["podman-docker", "docker-cli"], "default": ["docker"]}
+                "alt": ["podman-docker"], "default": ["docker"]}
     config_paths = [CONFIG]
     provides = ["containers"]
     topology_keys = ["ports", "services"]

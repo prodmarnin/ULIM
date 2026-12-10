@@ -61,7 +61,8 @@ class PhpFpmModule(BaseModule):
 
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
         plan = ModulePlan(self.id, self.title)
-        if view.port_free(9000, "tcp"):
+        owner = view.port_owner(9000, "tcp")
+        if view.port_free(9000, "tcp") or owner.startswith(("php-fpm", "php8")):
             listen = "127.0.0.1:9000"
             plan.notes.append("Пул слушает 127.0.0.1:9000")
         else:

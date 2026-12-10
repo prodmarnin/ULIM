@@ -40,6 +40,12 @@ class PostgresqlModule(BaseModule):
             plan.commands.append(CommandAction(
                 "инициализация кластера PostgreSQL", ["postgresql-setup", "--initdb"],
             ))
+        elif Path("/etc/init.d/postgresql").exists() and not (
+                Path("/var/lib/pgsql/data") / "PG_VERSION").exists():
+            # ALT: кластер не создан пакетом - initdb делает init-скрипт
+            plan.commands.append(CommandAction(
+                "инициализация кластера PostgreSQL", ["/etc/init.d/postgresql", "initdb"],
+            ))
         plan.notes.append("Слушает localhost:5432 (конфиг PostgreSQL не перезаписывается)")
         plan.notes.append("Удалённый доступ: настройте postgresql.conf и pg_hba.conf под задачу")
         plan.service_actions = ["enable", "restart"]

@@ -9,6 +9,8 @@
 """
 from __future__ import annotations
 
+import re
+
 from pathlib import Path
 
 from modules.base import BaseModule, CheckResult, FileChange, ModulePlan, merge_managed_block, read_text
@@ -59,14 +61,22 @@ ad_domain = {s['domain']}"""
         if s.get("server"):
             domain_block += f"\nad_server = {s['server']}"
         if "[sssd]" in original:
-            # В существующем [sssd] секция уже есть: второй такой же блок сделал
-            # бы конфиг невалидным (дубль секции). Дописываем только [domain/...],
-            # а про domains= честно предупреждаем — его правит админ.
+            # Второй [sssd] сделал бы конфиг невалидным (дубль секции).
+            # Добавляем только [domain/...], а в существующую [sssd] дописываем
+            # domains=, если его там нет: без него sssd не стартует вообще.
             block = domain_block
-            plan.warnings.append(
-                f"В {CONFIG} уже есть секция [sssd]: добавьте в неё "
-                f"domains = {s['domain']} вручную (ULIM секцию не дублирует)"
-            )
+            if "domains" not in re.search(r"^\[sssd\].*?(?=^\[|\Z)", original, re.S | re.M).group(0):
+                original = re.sub(
+                    r"(^\[sssd\][^\n]*\n)",
+                    rf"\1domains = {s['domain']}\n",
+                    original, count=1, flags=re.M,
+                )
+                plan.notes.append(f"В [sssd] добавлено domains = {s['domain']}")
+            else:
+                plan.warnings.append(
+                    f"В {CONFIG} [sssd] уже содержит domains: проверьте, что там есть "
+                    f"domains = {s['domain']} (ULIM не перезаписывает чужое значение)"
+                )
         else:
             block = f"""[sssd]
 services = nss, pam

@@ -477,6 +477,29 @@ vrrp_instance LIVE {
         self.assertIn("global_defs {", cleaned)
 
 
+    def test_sssd_adds_domains_when_missing(self):
+        # без domains= в [sssd] служба не стартует: дописываем, но секцию не дублируем
+        import tempfile
+        from pathlib import Path as P
+        from unittest import mock
+
+        from modules.base import ModulePlan
+        from modules.sssd import module as sssd
+
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = P(tmp) / "sssd.conf"
+            conf.write_text("[sssd]\nservices = nss, pam\n", encoding="utf-8")
+            module = sssd.SssdModule()
+            plan = ModulePlan("sssd", "SSSD")
+            plan.settings["domain"] = "new.lan"
+            with mock.patch.object(sssd, "CONFIG", str(conf)):
+                files = module.render(plan)
+            content = files[0].content
+            self.assertEqual(content.count("[sssd]"), 1)
+            self.assertIn("domains = new.lan", content)
+            self.assertIn("[domain/new.lan]", content)
+
+
 class DependencyTest(unittest.TestCase):
     def test_order_and_resolve(self):
         modules = {

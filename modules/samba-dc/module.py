@@ -27,7 +27,8 @@ class SambaDcModule(BaseModule):
     id = "samba-dc"
     title = "Samba DC"
     description = "Контроллер домена Active Directory"
-    packages = {"dnf": ["samba"], "apt": ["samba"], "default": ["samba"]}
+    packages = {"dnf": ["samba"], "apt": ["samba"],
+                "alt": ["samba", "samba-common-tools"], "default": ["samba"]}
     conflicts = ["samba"]
     provides = ["directory"]
     ports = [(389, "tcp"), (445, "tcp"), (88, "tcp")]
@@ -40,7 +41,8 @@ class SambaDcModule(BaseModule):
         if is_debian_family():
             self.service = self.detect_service("samba-ad-dc", "samba")
         else:
-            self.service = self.detect_service("samba", "samba-ad-dc")
+            # ALT: DC работает под smb.service (samba.service отсутствует)
+            self.service = self.detect_service("samba", "samba-ad-dc", "smb")
 
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
         plan = ModulePlan(self.id, self.title)
@@ -72,10 +74,14 @@ class SambaDcModule(BaseModule):
             return []
         realm = plan.settings.get("realm", "")
         short = plan.settings.get("domain", "")
+        tool = self.tool("samba-tool") or self.tool("samba-tool-plus")
+        if not tool:
+            plan.warnings.append("samba-tool не найден: установите samba-common-tools или netcmdplus")
+            return []
         # пароль передаётся аргументом (ограничение samba-tool): виден в ps на время запуска
         return [CommandAction(
             f"provision домена {realm}",
-            ["samba-tool", "domain", "provision", f"--realm={realm}", f"--domain={short}",
+            [tool, "domain", "provision", f"--realm={realm}", f"--domain={short}",
              f"--adminpass={password}", "--server-role=dc", "--use-rfc2307",
              "--dns-backend=SAMBA_INTERNAL"],
         )]
@@ -95,8 +101,9 @@ class SambaDcModule(BaseModule):
 
         validator = ValidationEngine()
         results = [validator.service(self.service or "samba"), validator.tcp_port(389)]
-        if self.tool("samba-tool"):
-            out = self.run(["samba-tool", "domain", "level", "show"], timeout=20)
+        tool = self.tool("samba-tool") or self.tool("samba-tool-plus")
+        if tool:
+            out = self.run([tool, "domain", "level", "show"], timeout=20)
             results.append(CheckResult("samba-tool domain level show", out.returncode == 0,
                                        (out.stdout + out.stderr).strip().splitlines()[0] if (out.stdout + out.stderr) else ""))
         return results

@@ -21,7 +21,8 @@ class PostgresqlModule(BaseModule):
     title = "PostgreSQL"
     description = "СУБД PostgreSQL"
     packages = {"dnf": ["postgresql-server"], "apt": ["postgresql"],
-                "alt": ["postgresql18"], "default": ["postgresql-server"]}
+                # ALT: служба и серверные бинарники - в postgresql18-server
+                "alt": ["postgresql18-server"], "default": ["postgresql-server"]}
     service = "postgresql"
     provides = ["sql"]
     ports = [(5432, "tcp")]

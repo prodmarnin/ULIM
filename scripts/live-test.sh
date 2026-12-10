@@ -29,7 +29,7 @@ STEP_TIMEOUT=${ULIM_TIMEOUT:-600}
 EXCLUDE=${ULIM_EXCLUDE:-}
 EXTRA_ARGS=${ULIM_EXTRA_ARGS:-}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-STAMP=$(date +%Y%m%d-%H%M)
+STAMP=$(date +%Y%m%d-%H%M%S)
 REPORT="$ROOT/docs/live-test-$STAMP.md"
 LOG_DIR="$ROOT/docs/live-test-$STAMP"
 

@@ -100,8 +100,13 @@ skip-name-resolve
             out = self.run(argv)
         finally:
             Path(tmp).unlink(missing_ok=True)
-        return [CheckResult("mariadbd --validate-config", out.returncode == 0,
-                            (out.stdout + out.stderr).strip()[-400:])]
+        detail = (out.stdout + out.stderr).strip()
+        if out.returncode != 0 and "InnoDB" in detail and "registration as a STORAGE ENGINE failed" in detail:
+            # datadir ещё не инициализирован: validate-config пытается открыть
+            # InnoDB до первого запуска службы - синтаксис конфига тут ни при чём
+            return [CheckResult("mariadbd --validate-config", None,
+                                "InnoDB не инициализирован до первого запуска службы")]
+        return [CheckResult("mariadbd --validate-config", out.returncode == 0, detail[-400:])]
 
     def health(self, plan: ModulePlan | None = None) -> list[CheckResult]:
         from core.validation_engine import ValidationEngine

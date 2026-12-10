@@ -10,7 +10,7 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
-from modules.base import BaseModule, CheckResult, FileChange, ModulePlan
+from modules.base import BaseModule, CheckResult, CommandAction, FileChange, ModulePlan
 
 CONFIG = "/etc/rsyslog.d/ulim.conf"
 HEADER = "# Управляется ULIM (linux-infra-manager). Не редактировать вручную.\n"
@@ -35,6 +35,10 @@ class RsyslogModule(BaseModule):
         plan.settings["port"] = 514
         plan.notes.append("Приём логов: udp/514 и tcp/514")
         plan.notes.append("Удалённые логи: /var/log/remote/<хост>/<программа>.log")
+        # каталог для логов удалённых хостов должен существовать до проверки;
+        # команда идёт в analyze: plan.commands из prepare_apply движок уже не читает
+        plan.commands.append(CommandAction("создать каталог /var/log/remote",
+                                           ["mkdir", "-p", "/var/log/remote"]))
         plan.service_actions = ["enable", "restart"]
         return plan
 
@@ -78,8 +82,4 @@ $template UlRemote,"/var/log/remote/%HOSTNAME%/%PROGRAMNAME%.log"
             CheckResult("каталог логов", Path("/var/log/remote").is_dir(), "/var/log/remote"),
         ]
 
-    def prepare_apply(self, plan: ModulePlan) -> list[FileChange]:
-        # каталог для логов удалённых хостов должен существовать до проверки
-        plan.commands.append(CommandAction("создать каталог /var/log/remote",
-                                           ["mkdir", "-p", "/var/log/remote"]))
-        return super().prepare_apply(plan)
+

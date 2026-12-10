@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 
 from modules.base import BaseModule, CheckResult, FileChange, ModulePlan, merge_managed_block, read_text
 
@@ -68,6 +69,13 @@ class KeepalivedModule(BaseModule):
         plan.notes.append(f"VIP: {vip}/{network.prefixlen} на {iface.name} (свободен)")
         plan.notes.append(f"virtual_router_id {plan.settings['router_id']}: одинаковый на всех узлах с этим VIP")
         plan.notes.append("На втором узле: state BACKUP, priority меньше 100")
+        existing = read_text(CONFIG)
+        for name in re.findall(r"^\s*interface\s+(\S+)", existing, re.MULTILINE):
+            if name not in view.snapshot.interfaces:
+                plan.warnings.append(
+                    f"в существующем {CONFIG} указан interface {name}, которого нет в системе: "
+                    "keepalived не запустится, пока эта строка там"
+                )
         plan.service_actions = ["enable", "restart"]
         return plan
 

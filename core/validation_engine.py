@@ -121,10 +121,16 @@ class ValidationEngine:
         self.discovery = discovery
 
     # -- базовые проверки --
-    def service(self, unit: str) -> CheckResult:
-        out = run(["systemctl", "is-active", unit], timeout=5)
-        state = out.stdout.strip() or out.stderr.strip() or "unknown"
-        return CheckResult(f"служба {unit}", out.returncode == 0 and state == "active", state)
+    def service(self, unit: str, wait: float = 5.0) -> CheckResult:
+        """Служба активна? activating/deactivating ждём до wait секунд."""
+        deadline = time.monotonic() + wait
+        while True:
+            out = run(["systemctl", "is-active", unit], timeout=5)
+            state = out.stdout.strip() or out.stderr.strip() or "unknown"
+            result = CheckResult(f"служба {unit}", out.returncode == 0 and state == "active", state)
+            if result.ok or state not in ("activating", "deactivating") or time.monotonic() >= deadline:
+                return result
+            time.sleep(0.25)
 
     def _retry(self, attempt, wait: float, delay: float = 0.25) -> CheckResult:
         """Повторять проверку до успеха или истечения wait секунд.
@@ -156,7 +162,9 @@ class ValidationEngine:
             out = run(["ss", "-H", "-ulpn"], timeout=5)
             for line in out.stdout.splitlines():
                 parts = line.split()
-                if len(parts) >= 5 and parts[0] == "udp" and parts[4].rsplit(":", 1)[-1] == str(port):
+                # формат iproute2: State Recv-Q Send-Q Local:Port Peer:Port Process
+                # (с -u все строки и так UDP, слова «udp» в выводе нет)
+                if len(parts) >= 4 and parts[3].rsplit(":", 1)[-1] == str(port):
                     return CheckResult(f"udp/{port} слушается", True, line.strip())
             return CheckResult(f"udp/{port} слушается", False, "нет слушающего сокета")
 

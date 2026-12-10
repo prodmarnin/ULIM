@@ -68,7 +68,8 @@ class ListenerRetryTest(unittest.TestCase):
 
         from core.validation_engine import ValidationEngine
 
-        outputs = ["", "", "udp UNCONN 0 0 0.0.0.0:123 0.0.0.0:* users:((\"chronyd\",pid=1,fd=6))"]
+        # реальный формат iproute2: State Recv-Q Send-Q Local:Port Peer:Port Process
+        outputs = ["", "", "UNCONN 0 0 0.0.0.0:123 0.0.0.0:* users:((\"chronyd\",pid=1,fd=6))"]
         calls = []
 
         def fake_run(argv, **kw):  # noqa: ARG001

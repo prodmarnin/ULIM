@@ -24,7 +24,8 @@ class GrafanaModule(BaseModule):
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
         plan = ModulePlan(self.id, self.title)
         owner = view.port_owner(3000, "tcp")
-        if owner and owner != "grafana-server":
+        # процесс может называться grafana или grafana-server: это мы сами
+        if owner and owner not in ("grafana-server", "grafana"):
             plan.conflicts.append(Conflict(
                 "port-conflict", "critical", f"tcp/3000 занят ({owner})",
             ))

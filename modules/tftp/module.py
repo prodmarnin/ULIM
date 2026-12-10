@@ -24,11 +24,13 @@ class TftpModule(BaseModule):
     topology_keys = ["ports"]
 
     def __init__(self):
-        self.pm = detect_system().package_manager
-        self.service = "tftpd-hpa" if self.pm == "apt" else "tftp.socket"
+        # Debian: tftpd-hpa, Fedora: tftp.socket, ALT: tftp (см. systemd-юниты)
+        self.service = self.detect_service("tftpd-hpa", "tftp.socket", "tftp")
 
     def _root(self) -> str:
-        return "/srv/tftp" if self.pm == "apt" else "/var/lib/tftpboot"
+        from core.system import is_debian_family
+
+        return "/srv/tftp" if is_debian_family() else "/var/lib/tftpboot"
 
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
         plan = ModulePlan(self.id, self.title)

@@ -27,7 +27,8 @@ class NodeExporterModule(BaseModule):
         # пакеты prometheus-node-exporter (apt/dnf) дают юнит
         # prometheus-node-exporter.service, а не node_exporter:
         # `systemctl enable --now node_exporter` падал и откатывал apply
-        self.service = self.detect_service("prometheus-node-exporter", "node_exporter")
+        self.service = self.detect_service(
+            "prometheus-node-exporter", "prometheus-node_exporter", "node_exporter")
 
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
         plan = ModulePlan(self.id, self.title)

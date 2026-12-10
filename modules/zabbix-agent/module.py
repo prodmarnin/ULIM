@@ -57,8 +57,13 @@ Hostname={s['hostname']}
     def validate_static(self, files: list[FileChange]) -> list[CheckResult]:
         return [CheckResult("zabbix_agentd", None, "проверка конфига в health (служба и порт)")]
 
+    def prepare_apply(self, plan: ModulePlan) -> list[FileChange]:
+        # юнит появляется только после установки пакета: выбираем его заново
+        self.service = self.detect_service("zabbix-agent", "zabbix_agentd", "zabbix-agent2")
+        return super().prepare_apply(plan)
+
     def health(self, plan: ModulePlan | None = None) -> list[CheckResult]:
         from core.validation_engine import ValidationEngine
 
         validator = ValidationEngine()
-        return [validator.service("zabbix-agent"), validator.tcp_port(10050)]
+        return [validator.service(self.service), validator.tcp_port(10050)]

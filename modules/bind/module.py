@@ -54,6 +54,7 @@ def reverse_records(network: ipaddress.IPv4Network, hostname: str, address: str,
 @   IN  SOA ns1.{zone}. root.{zone}. (
         {serial} 3600 900 604800 86400 )
 @   IN  NS   ns1.{zone}.
+ns1 IN  A    {address}
 {last} IN PTR {short}.
 """
 
@@ -77,12 +78,15 @@ class BindModule(BaseModule):
         "alt": ["bind"],
         "default": ["bind", "bind-utils"],
     }
-    service = "named"
     config_paths = [ZONE_CONF, ZONE_FILE, REV_FILE]
     provides = ["dns"]
     ports = [(53, "udp"), (53, "tcp")]
     conflicts = ["dnsmasq"]
     topology_keys = ["subnets", "ports"]
+
+    def __init__(self):
+        # ALT: bind.service; Fedora/Debian: named
+        self.service = self.detect_service("named", "bind")
 
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
         plan = ModulePlan(self.id, self.title)

@@ -84,8 +84,14 @@ skip-name-resolve
         with tempfile.NamedTemporaryFile("w", suffix=".cnf", delete=False) as fh:
             fh.write(conf.content)
             tmp = fh.name
+        import os
+
+        argv = [binary, f"--defaults-file={tmp}", "--validate-config"]
+        if os.geteuid() == 0:
+            # mariadbd отказывается validating от root без явного пользователя
+            argv.append("--user=mysql" if self.tool("mysql") else "--user=root")
         try:
-            out = self.run([binary, f"--defaults-file={tmp}", "--validate-config"])
+            out = self.run(argv)
         finally:
             Path(tmp).unlink(missing_ok=True)
         return [CheckResult("mariadbd --validate-config", out.returncode == 0,

@@ -105,9 +105,20 @@ class KeepalivedModule(BaseModule):
             out = self.run([binary, "-t", "-f", tmp])
         finally:
             Path(tmp).unlink(missing_ok=True)
-        if out.returncode != 0 and ("unknown option" in out.stderr.lower() or "invalid option" in out.stderr.lower()):
+        detail = (out.stdout + out.stderr).strip()
+        if out.returncode != 0 and ("unknown option" in detail.lower() or "invalid option" in detail.lower()):
             return [CheckResult("keepalived -t", None, "keepalived без поддержки -t")]
-        return [CheckResult("keepalived -t", out.returncode == 0, (out.stdout + out.stderr).strip()[-300:])]
+        if out.returncode != 0:
+            # чужой (дистрибутивный) keepalived.conf может содержать
+            # vrrp_garp_interval 0, который новые версии отвергают: это не наш блок
+            bad = [line for line in detail.splitlines() if "invalid" in line.lower()]
+            foreign = [line for line in bad
+                       if "vrrp_garp_interval" in line or "vrrp_gna_interval" in line]
+            if bad and len(foreign) == len(bad):
+                return [CheckResult("keepalived -t", None,
+                                    "недопустимые значения (0) в существующем keepalived.conf, "
+                                    "не блок ULIM: поправьте строки vrrp_garp_interval/vrrp_gna_interval")]
+        return [CheckResult("keepalived -t", out.returncode == 0, detail[-300:])]
 
     def health(self, plan: ModulePlan | None = None) -> list[CheckResult]:
         from core.validation_engine import ValidationEngine

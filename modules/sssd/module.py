@@ -41,6 +41,9 @@ class SssdModule(BaseModule):
         plan.settings.setdefault("server", "")
         plan.warnings.append("Домен не задан: --set sssd:domain=<домен> --set sssd:server=<ip>")
         plan.notes.append("После конфига включите вход в домен вручную: authselect select sssd")
+        if not plan.settings.get("domain"):
+            # sssd без домена не стартует: не пытаемся запускать службу
+            self.service = ""
         plan.notes.append("Порт LDAP/Kerberos обнаруживается в listening-портах, если DC рядом")
         for port, proto, service in ((389, "tcp", "LDAP"), (88, "tcp", "Kerberos"), (445, "tcp", "SMB")):
             if not view.port_free(port, proto):
@@ -93,7 +96,9 @@ domains = {s['domain']}
         from core.validation_engine import ValidationEngine
 
         validator = ValidationEngine()
-        results = [validator.service("sssd")]
+        if not self.service:
+            return [CheckResult("служба sssd", None, "домен не задан: служба не запускается")]
+        results = [validator.service(self.service)]
         if self.tool("getent") and plan and plan.settings.get("domain"):
             if not Path("/etc/krb5.keytab").exists():
                 # без вступления в домен (keytab) запрос пользователя бессмыслен:

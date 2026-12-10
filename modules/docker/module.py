@@ -72,7 +72,8 @@ class DockerModule(BaseModule):
         validator = ValidationEngine()
         results = [validator.service(self.service)]
         if self.tool("docker"):
-            out = self.run(["docker", "info", "--format", "{{.ServerVersion}}"], timeout=30)
+            # без Go-шаблона: podman-docker не поддерживает {{.ServerVersion}}
+            out = self.run(["docker", "info"], timeout=30)
             results.append(CheckResult("docker info", out.returncode == 0,
-                                       (out.stdout or out.stderr).strip()[:200]))
+                                       ((out.stdout or "") + (out.stderr or "")).strip()[:200]))
         return results

@@ -3,6 +3,12 @@
 Формат: [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии по [SemVer](https://semver.org/lang/ru/).
 
+## [0.2.3-fix-by-vlad] — 2026-12-10
+
+Версия-метка после полного живого прогона на ALT Linux 11.1.1:
+**все 42 модуля OK** (apply + verify + повтор). Подробности:
+`docs/live-test/SUMMARY.md`; полный журнал работ: `docs/WORKLOG.md`.
+
 ## [0.2.2] — 2026-12-10
 
 ### Проверено

@@ -6,6 +6,9 @@
 Все данные берутся из реального обнаружения; действия, меняющие систему,
 выполняются только после подтверждения и с бэкапом (DeploymentEngine).
 Оформление: цветовая тема в ui/widgets.py (256 цветов, если терминал умеет).
+
+Каркас экранов: рамка с заголовком слева и контекстом справа, подвал с
+подсвеченными клавишами и позицией прокрутки, выделение — полной строкой.
 """
 from __future__ import annotations
 
@@ -36,21 +39,27 @@ from ui.widgets import (
     message,
     ask,
     pager,
+    progress_text,
     safe_addstr,
+    window_offset,
 )
 
+# (иконка, пункт меню, строка-описание под списком)
 MENU_ITEMS = [
-    ("▣", "Обзор системы"),
-    ("◈", "Сетевая топология"),
-    ("⇄", "Узлы стенда (SSH)"),
-    ("⚙", "Управление компонентами"),
-    ("⇩", "Установка компонентов"),
-    ("✦", "Автоматическая настройка"),
-    ("⚑", "Управление службами"),
-    ("✓", "Проверка инфраструктуры"),
-    ("≣", "Логи и диагностика"),
-    ("☰", "Настройки системы"),
+    ("▣", "Обзор системы", "интерфейсы, адреса, шлюзы, статусы модулей"),
+    ("◈", "Сетевая топология", "обнаруженные объекты сети и конфликты"),
+    ("⇄", "Узлы стенда (SSH)", "инвентарь узлов, обнаружение, deploy"),
+    ("⚙", "Управление компонентами", "статусы модулей, конфиги, службы"),
+    ("⇩", "Установка компонентов", "пакеты и зависимости (pkg)"),
+    ("✦", "Автоматическая настройка", "план модуля, diff, применение"),
+    ("⚑", "Управление службами", "старт, стоп, перезапуск, автозапуск"),
+    ("✓", "Проверка инфраструктуры", "health всех установленных компонентов"),
+    ("≣", "Логи и диагностика", "последний журнал ULIM"),
+    ("☰", "Настройки системы", "dry-run, каталоги бэкапов и состояния"),
 ]
+
+# заголовки групп перед пунктом с указанным индексом
+MENU_GROUPS = {0: "ОБЗОР", 3: "КОМПОНЕНТЫ", 6: "ОБСЛУЖИВАНИЕ"}
 
 
 class App:
@@ -72,31 +81,104 @@ class App:
         files = sorted(directory.glob("*.log")) if directory.is_dir() else []
         return files[-1] if files else None
 
-    # -- общие элементы ----------------------------------------------
-    def choose(self, title: str, items: list[str], hint: str = "↑/↓ Enter q выход") -> int:
+    # -- главное меню -------------------------------------------------
+    def _summary_rows(self) -> list[tuple[str, str, str]]:
+        """(подпись, значение, стиль) для панели сводки справа."""
+        system = self.snapshot.system
+        rows: list[tuple[str, str, str]] = [
+            ("ОС", system.label, "title"),
+            ("Хост", system.hostname, ""),
+            ("Ядро", system.kernel, ""),
+            ("Пакеты", system.package_manager or "неизвестно", ""),
+        ]
+        addresses = []
+        for iface in self.snapshot.interfaces.values():
+            if not iface.up:
+                continue
+            for address in iface.ipv4():
+                if address.scope == "global":
+                    addresses.append(f"{address.cidr} ({iface.name})")
+        rows.append(("Сеть", addresses[0] if addresses else "нет адреса",
+                     "ok" if addresses else "dim"))
+        gateways = self.snapshot.gateways()
+        rows.append(("Шлюз", gateways[0] if gateways else "нет", "" if gateways else "dim"))
+        rows.append(("", "", ""))
+        rows.append(("Модулей", str(len(self.modules.all())), "accent"))
+        rows.append(("Объектов", str(len(self.topology.nodes)), "accent"))
+        conflicts = len(self.topology.conflicts)
+        rows.append(("Конфликтов", str(conflicts), "err" if conflicts else "ok"))
+        return rows
+
+    def _draw_summary(self, top: int, left: int) -> None:
+        rows = self._summary_rows()
+        y = top
+        for label, value, style in rows:
+            if not label:
+                y += 1
+                continue
+            safe_addstr(self.win, y, left, f"{label + ':':12}", attr("dim"))
+            safe_addstr(self.win, y, left + 12, value, attr(style))
+            y += 1
+
+    def _menu_rows(self) -> list[tuple[str, str, int]]:
+        """Строки меню: («group»|«item», текст, индекс пункта или -1)."""
+        rows: list[tuple[str, str, int]] = []
+        for i, (icon, title, _desc) in enumerate(MENU_ITEMS):
+            if i in MENU_GROUPS:
+                rows.append(("group", MENU_GROUPS[i], -1))
+            number = i + 1 if i < 9 else 0
+            rows.append(("item", f"{number}  {icon}  {title}", i))
+        return rows
+
+    def main_menu(self) -> int:
         index = 0
+        rows = self._menu_rows()
+        row_of = {item: row for row, (kind, _text, item) in enumerate(rows) if kind == "item"}
         while True:
-            height, width = draw_frame(self.win, title)
+            right = (f"{self.snapshot.system.hostname} · "
+                     f"dry-run: {'да' if self.dry_run else 'НЕТ'}")
+            height, width = draw_frame(self.win, f"ULIM {__version__}", right)
             top = 2
-            if height >= 22:
+            if height >= 16:
                 used = banner(self.win, 2, 4, width)
                 if used:
                     top = 2 + used + 1
-            for i, item in enumerate(items):
-                y = top + i
-                if y >= height - 3:
+            if width >= 78:
+                self._draw_summary(2, 4 + 33)
+            body = max(1, height - top - 3)
+            offset = window_offset(row_of[index], body, len(rows))
+            for row in range(body):
+                position = offset + row
+                if position >= len(rows):
                     break
-                if i == index:
-                    safe_addstr(self.win, y, 4, f" ▸ {item} ", attr("sel", curses.A_BOLD))
+                kind, text, item = rows[position]
+                y = top + row
+                if kind == "group":
+                    safe_addstr(self.win, y, 3, f"▌ {text}", attr("accent", curses.A_BOLD))
+                elif item == index:
+                    safe_addstr(self.win, y, 3, f" ▸ {text} ",
+                                attr("sel", curses.A_BOLD))
                 else:
-                    safe_addstr(self.win, y, 4, f"   {item}")
+                    safe_addstr(self.win, y, 5, text)
+            safe_addstr(self.win, height - 3, 3, MENU_ITEMS[index][2][:width - 6],
+                        attr("dim"))
+            hint = ("↑/↓ выбор  Enter открыть  1–9 переход  q выход" if width >= 60
+                    else "↑/↓ Enter  q выход")
             draw_footer(self.win, hint)
             self.win.refresh()
             key = self.win.getch()
             if key in (curses.KEY_UP, ord("k")):
                 index = max(0, index - 1)
             elif key in (curses.KEY_DOWN, ord("j")):
-                index = min(len(items) - 1, index + 1)
+                index = min(len(MENU_ITEMS) - 1, index + 1)
+            elif key == curses.KEY_HOME:
+                index = 0
+            elif key == curses.KEY_END:
+                index = len(MENU_ITEMS) - 1
+            elif ord("1") <= key <= ord("9"):
+                index = key - ord("1")
+            elif key == ord("0"):
+                index = 9
             elif key in (10, 13, curses.KEY_ENTER):
                 return index
             elif key in (ord("q"), 27):
@@ -105,12 +187,7 @@ class App:
     # -- главный цикл ------------------------------------------------
     def run(self) -> int:
         while True:
-            items = [f"{icon}  {title}" for icon, title in MENU_ITEMS]
-            choice = self.choose(
-                f"ULIM {__version__}   dry-run: {'да' if self.dry_run else 'НЕТ'}",
-                items,
-                "↑/↓ Enter выбор   q выход",
-            )
+            choice = self.main_menu()
             if choice < 0:
                 return 0
             try:
@@ -183,16 +260,23 @@ class App:
         modules = [m for m in self.modules.all() if m.service]
         index = 0
         while True:
-            height, _width = draw_frame(self.win, "Управление службами")
+            height, _width = draw_frame(
+                self.win, "Управление службами",
+                f"{len(modules)} с службой",
+            )
             win = self.win
             safe_addstr(win, 1, 2,
                         f"{'ID':14} {'СЛУЖБА':22} {'СОСТОЯНИЕ':14} ПАКЕТ",
-                        attr("accent", curses.A_BOLD))
-            for i, module in enumerate(modules):
-                status = module.status()
-                y = 2 + i
-                if y >= height - 3:
+                        attr("head", curses.A_BOLD))
+            body = max(1, height - 5)
+            offset = window_offset(index, body, len(modules))
+            for row in range(body):
+                i = offset + row
+                if i >= len(modules):
                     break
+                module = modules[i]
+                status = module.status()
+                y = 2 + row
                 if i == index:
                     safe_addstr(win, y, 2,
                                 f"{module.id:14} {module.service:22} {status.service:14} "
@@ -211,7 +295,11 @@ class App:
                 ]:
                     safe_addstr(win, y, x, text, attr(style))
                     x += len(text)
-            draw_footer(win, "↑/↓ выбор  s старт  x стоп  r перезапуск  e автозапуск  q выход")
+            draw_footer(
+                win,
+                "↑/↓ выбор  s старт  x стоп  r перезапуск  e автозапуск  q выход",
+                progress_text(offset, body, len(modules)),
+            )
             win.refresh()
             key = win.getch()
             if key in (curses.KEY_UP, ord("k")):
@@ -274,7 +362,7 @@ class App:
     # -- настройки -----------------------------------------------------
     def settings_flow(self) -> None:
         while True:
-            draw_frame(self.win, "Настройки системы")
+            draw_frame(self.win, "Настройки системы", "d переключить  q выход")
             rows = [
                 ("dry-run", "ВКЛ — изменения только показываются" if self.dry_run
                  else "ВЫКЛ — изменения применяются", "ok" if self.dry_run else "warn"),
@@ -287,8 +375,7 @@ class App:
             for i, (key, value, style) in enumerate(rows):
                 safe_addstr(self.win, 2 + i, 2, f"{key + ':':12}", attr("accent", curses.A_BOLD))
                 safe_addstr(self.win, 2 + i, 14, value, attr(style))
-            safe_addstr(self.win, 2 + len(rows) + 1, 2,
-                        "d — переключить dry-run, q — выход", attr("dim"))
+            draw_footer(self.win, "d переключить dry-run  q выход")
             self.win.refresh()
             key = self.win.getch()
             if key == ord("d"):

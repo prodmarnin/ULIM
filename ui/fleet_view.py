@@ -12,7 +12,17 @@ from pathlib import Path
 from core.fleet import collect_remote, deploy_module, fleet_lines
 from core.inventory import load_inventory
 from ui.module_menu import draw_module_menu
-from ui.widgets import ask, attr, draw_footer, draw_frame, message, pager, safe_addstr
+from ui.widgets import (
+    ask,
+    attr,
+    draw_footer,
+    draw_frame,
+    message,
+    pager,
+    progress_text,
+    safe_addstr,
+    window_offset,
+)
 
 
 def _login_kind(node) -> str:
@@ -47,16 +57,21 @@ def draw_fleet_menu(
             f"{'ИМЯ':14} {'АДРЕС':30} {'ПОЛЬЗОВАТЕЛЬ':12} ВХОД",
             attr("accent", curses.A_BOLD),
         )
-        for i, node in enumerate(nodes):
-            y = 2 + i
-            if y >= height - 3:
+        body = max(1, height - 4)
+        offset = window_offset(index, body, len(nodes))
+        for row in range(body):
+            i = offset + row
+            if i >= len(nodes):
                 break
+            node = nodes[i]
+            y = 2 + row
             line = f"{node.name:14} {node.host:30} {node.user:12} {_login_kind(node)}"
             if i == index:
                 safe_addstr(win, y, 2, f"▸ {line}", attr("sel", curses.A_BOLD))
             else:
                 safe_addstr(win, y, 2, f"  {line}", attr("accent"))
-        draw_footer(win, "↑/↓ выбор  s обнаружение всех  d применить модуль  q выход")
+        draw_footer(win, "↑/↓ выбор  s обнаружение всех  d применить модуль  q выход",
+                    progress_text(offset, body, len(nodes)))
         win.refresh()
         key = win.getch()
         if key in (curses.KEY_UP, ord("k")):

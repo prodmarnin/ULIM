@@ -46,7 +46,17 @@ def changeset_lines(cs: ChangeSet) -> list[Line]:
 
 
 def configure_lines(changesets: list[ChangeSet]) -> list[Line]:
-    lines: list[Line] = []
+    files = sum(len(cs.files) for cs in changesets)
+    commands = sum(len(cs.commands) for cs in changesets)
+    critical = sum(
+        1 for cs in changesets for c in cs.plan.conflicts if c.severity == "critical"
+    )
+    lines: list[Line] = [
+        (f"▌ Модулей: {len(changesets)}   файлов: {files}   команд: {commands}"
+         f"   критических конфликтов: {critical}",
+         "err" if critical else "accent"),
+        "",
+    ]
     for cs in changesets:
         lines.extend(changeset_lines(cs))
     return lines

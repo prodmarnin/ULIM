@@ -16,7 +16,17 @@ def _kv(key: str, value: str, style: str = "") -> Line:
 
 def dashboard_lines(snapshot: Snapshot, topology: Topology, modules: list) -> list[Line]:
     system = snapshot.system
+    statuses = [(module, module.status()) for module in modules]
+    installed = sum(1 for _module, status in statuses if status.installed)
+    up_interfaces = sum(1 for iface in snapshot.interfaces.values() if iface.up)
     lines: list[Line] = [
+        _section("Сводка"),
+        _kv("интерфейсы", f"{up_interfaces} UP из {len(snapshot.interfaces)}",
+            "ok" if up_interfaces else "warn"),
+        _kv("модули", f"{installed} установлено из {len(modules)}"),
+        _kv("конфликты", str(len(topology.conflicts)),
+            "err" if topology.conflicts else "ok"),
+        "",
         _section("Система"),
         _kv("ОС", f"{system.label} ({system.arch})", "title"),
         _kv("Хост", system.hostname),
@@ -49,8 +59,7 @@ def dashboard_lines(snapshot: Snapshot, topology: Topology, modules: list) -> li
     else:
         lines.append(("  ✓ конфликтов не обнаружено", "ok"))
     lines += ["", _section("Модули")]
-    for module in modules:
-        status = module.status()
+    for module, status in statuses:
         installed = "установлен" if status.installed else "нет"
         style = "ok" if status.installed else "dim"
         service_style = {

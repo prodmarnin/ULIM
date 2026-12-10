@@ -8,6 +8,9 @@
 Стиль: тёмный фон терминала, голубые рамки, синие заголовки, зелёный успех,
 жёлтое внимание, красные ошибки. Эмодзи не используем: только узкие символы
 (▸ ▌ ▣ ◈ ⚙ ✓ ✗ ⚠ •), чтобы не ломать сетку.
+
+Помощники wrap_text/footer_segments/window_offset/progress_text — чистые
+функции без curses: их поведение проверяется в tests/test_ui.py.
 """
 from __future__ import annotations
 
@@ -56,6 +59,7 @@ def init_theme() -> None:
             "border": 67,    # приглушённый синий
             "mark": 141,     # фиолетовый
             "sel": 24,       # фон выделения (тёмно-синий)
+            "head": 153,     # светло-голубой для шапки таблиц
         }
         bg_sel = palette["sel"]
         _add("title", palette["title"])
@@ -66,6 +70,7 @@ def init_theme() -> None:
         _add("dim", palette["dim"])
         _add("border", palette["border"])
         _add("mark", palette["mark"])
+        _add("head", palette["head"])
         _add("sel", 255, bg_sel)
         _add("sel_accent", palette["title"], bg_sel)
     else:
@@ -77,6 +82,7 @@ def init_theme() -> None:
         _add("dim", curses.COLOR_WHITE)
         _add("border", curses.COLOR_CYAN)
         _add("mark", curses.COLOR_MAGENTA)
+        _add("head", curses.COLOR_CYAN)
         _add("sel", curses.COLOR_BLACK, curses.COLOR_CYAN)
         _add("sel_accent", curses.COLOR_BLUE, curses.COLOR_CYAN)
 
@@ -86,6 +92,74 @@ def attr(style: str = "", extra: int = 0) -> int:
     pair = THEME.get(style, 0)
     base = curses.color_pair(pair) if pair else 0
     return base | extra
+
+
+# ------------------------------------------------------------ чистые помощники
+def wrap_text(text: str, width: int) -> list[str]:
+    """Перенести текст по словам под ширину width.
+
+    Длинные слова (пути, URL, ключи) режутся принудительно: иначе строка
+    вылезает за рамку и curses молча обрезает её.
+    """
+    if not text or width <= 0:
+        return []
+    result: list[str] = []
+    for raw in text.splitlines():
+        words = raw.split()
+        if not words:
+            result.append("")
+            continue
+        line = ""
+        for word in words:
+            while len(word) > width:
+                if line:
+                    result.append(line)
+                    line = ""
+                result.append(word[:width])
+                word = word[width:]
+            candidate = f"{line} {word}".strip()
+            if len(candidate) > width and line:
+                result.append(line)
+                line = word
+            else:
+                line = candidate
+        result.append(line)
+    return result
+
+
+def footer_segments(hint: str) -> list[tuple[str, str]]:
+    """Разобрать подсказку «клавиша описание  клавиша описание».
+
+    Подсказки разделяются двумя пробелами; первое слово элемента — клавиша,
+    остальное — описание. Возвращает [(клавиша, описание)].
+    """
+    segments: list[tuple[str, str]] = []
+    for part in hint.split("  "):
+        part = part.strip()
+        if not part:
+            continue
+        key, _, desc = part.partition(" ")
+        segments.append((key, desc))
+    return segments
+
+
+def window_offset(index: int, body: int, total: int) -> int:
+    """Смещение прокрутки, при котором строка index видна в окне из body строк."""
+    if body <= 0 or total <= body:
+        return 0
+    offset = index - body + 1 if index >= body else 0
+    return max(0, min(offset, total - body))
+
+
+def progress_text(offset: int, body: int, total: int) -> str:
+    """Позиция прокрутки для подвала: «1–20/95 · 21%» или «5 строк»."""
+    if total <= 0:
+        return ""
+    if total <= body:
+        return f"{total} строк"
+    end = min(offset + body, total)
+    percent = min(100, end * 100 // total)
+    return f"{offset + 1}–{end}/{total} · {percent}%"
 
 
 # ------------------------------------------------------------------ виджеты
@@ -118,8 +192,8 @@ def safe_addstr(win, y: int, x: int, text: str, extra: int = 0) -> None:
         pass
 
 
-def draw_frame(win, title: str) -> tuple[int, int]:
-    """Рамка с заголовком; возвращает размеры окна."""
+def draw_frame(win, title: str, right: str = "") -> tuple[int, int]:
+    """Рамка с заголовком слева и (необязательным) контекстом справа."""
     height, width = win.getmaxyx()
     win.erase()
     border_attr = attr("border")
@@ -132,16 +206,31 @@ def draw_frame(win, title: str) -> tuple[int, int]:
     if border_attr:
         win.attroff(border_attr)
     safe_addstr(win, 0, 2, f" ▌ {title} ", attr("title", curses.A_BOLD))
+    if right and width > len(title) + len(right) + 8:
+        safe_addstr(win, 0, width - len(right) - 3, f" {right} ", attr("dim"))
     return height, width
 
 
-def draw_footer(win, hint: str) -> None:
-    height, _width = win.getmaxyx()
-    safe_addstr(win, height - 2, 2, f" {hint}", attr("dim"))
+def draw_footer(win, hint: str, right: str = "") -> None:
+    """Подвал: клавиши с подсветкой, справа — необязательный статус."""
+    height, width = win.getmaxyx()
+    y = height - 2
+    x = 3
+    for key, desc in footer_segments(hint):
+        if x >= width - 2:
+            break
+        safe_addstr(win, y, x, key, attr("accent", curses.A_BOLD))
+        x += len(key)
+        if desc:
+            safe_addstr(win, y, x, f" {desc}", attr("dim"))
+            x += len(desc) + 1
+        x += 2
+    if right:
+        safe_addstr(win, y, max(x, width - len(right) - 3), right, attr("dim"))
 
 
-def pager(win, title: str, lines: list[Line], hint: str = "↑/↓ прокрутка, q выход") -> None:
-    """Постраничный просмотр списка строк (можно цветных)."""
+def pager(win, title: str, lines: list[Line], hint: str = "↑/↓ прокрутка  q выход") -> None:
+    """Постраничный просмотр списка строк (можно цветных) с позицией."""
     offset = 0
     while True:
         height, _width = draw_frame(win, title)
@@ -151,7 +240,7 @@ def pager(win, title: str, lines: list[Line], hint: str = "↑/↓ прокру�
             if index >= len(lines):
                 break
             put_line(win, 1 + i, 2, lines[index])
-        draw_footer(win, hint)
+        draw_footer(win, hint, progress_text(offset, body, len(lines)))
         win.refresh()
         key = win.getch()
         if key in (curses.KEY_DOWN, ord("j")):
@@ -162,6 +251,10 @@ def pager(win, title: str, lines: list[Line], hint: str = "↑/↓ прокру�
             offset = min(max(0, len(lines) - body), offset + body)
         elif key == curses.KEY_PPAGE:
             offset = max(0, offset - body)
+        elif key in (ord("g"), curses.KEY_HOME):
+            offset = 0
+        elif key in (ord("G"), curses.KEY_END):
+            offset = max(0, len(lines) - body)
         elif key in (ord("q"), 27):
             return
 
@@ -169,7 +262,9 @@ def pager(win, title: str, lines: list[Line], hint: str = "↑/↓ прокру�
 def ask(win, question: str) -> bool:
     """Да/нет в нижней строке экрана."""
     height, _width = win.getmaxyx()
-    safe_addstr(win, height - 2, 2, f" {question} [y/N] ", attr("warn", curses.A_BOLD))
+    safe_addstr(win, height - 2, 2, f" {question} ", attr("warn", curses.A_BOLD))
+    x = 3 + len(question) + 1
+    safe_addstr(win, height - 2, x, "[y/N]", attr("accent", curses.A_BOLD))
     win.refresh()
     while True:
         key = win.getch()
@@ -180,8 +275,8 @@ def ask(win, question: str) -> bool:
 
 
 def message(win, text: str, wait: bool = True) -> None:
-    """Сообщение в рамке; при wait=True ждёт любую клавишу."""
-    height, _width = win.getmaxyx()
+    """Сообщение в рамке с переносом длинных строк; ждёт клавишу при wait."""
+    height, width = win.getmaxyx()
     win.erase()
     border_attr = attr("border")
     if border_attr:
@@ -192,9 +287,15 @@ def message(win, text: str, wait: bool = True) -> None:
         pass
     if border_attr:
         win.attroff(border_attr)
-    for i, line in enumerate(text.splitlines()[: height - 4]):
-        style = attr("err") if line.startswith(("Ошибка", "ВНИМАНИЕ")) else 0
-        safe_addstr(win, 2 + i, 2, line, style)
+    y = 2
+    limit = height - 4
+    for raw in text.splitlines():
+        style = attr("err") if raw.startswith(("Ошибка", "ВНИМАНИЕ")) else 0
+        for line in wrap_text(raw, max(10, width - 6)) or [""]:
+            if y >= limit:
+                break
+            safe_addstr(win, y, 2, line, style)
+            y += 1
     if wait:
         safe_addstr(win, height - 2, 2, " любая клавиша…", attr("dim"))
         win.refresh()
@@ -215,4 +316,7 @@ def banner(win, y: int, x: int, width: int) -> int:
         return 0
     for i, line in enumerate(art):
         safe_addstr(win, y + i, x, line, attr("accent", curses.A_BOLD))
-    return len(art)
+    subtitle = "  Universal Linux Infrastructure Manager"
+    if width >= len(subtitle) + 4:
+        safe_addstr(win, y + len(art), x, subtitle, attr("dim"))
+    return len(art) + 1

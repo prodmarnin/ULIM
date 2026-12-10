@@ -3,7 +3,14 @@ from __future__ import annotations
 
 import curses
 
-from ui.widgets import attr, draw_footer, draw_frame, safe_addstr
+from ui.widgets import (
+    attr,
+    draw_footer,
+    draw_frame,
+    progress_text,
+    safe_addstr,
+    window_offset,
+)
 
 HEADER_ID = 5
 HEADER = f"{'ID':15} {'НАЗВАНИЕ':29} {'ПАКЕТ':4} {'СЛУЖБА':12} {'ВЕРСИЯ':10} КОНФИГ"
@@ -66,6 +73,7 @@ def draw_module_menu(win, modules: list, title: str = "Управление ко
         draw_footer(
             win,
             "↑/↓ выбор  Space отметить  a все  n ненастроенные  Enter продолжить  q отмена",
+            progress_text(offset, body, len(modules)),
         )
         win.refresh()
         key = win.getch()

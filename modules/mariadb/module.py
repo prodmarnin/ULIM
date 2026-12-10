@@ -67,6 +67,7 @@ class MariadbModule(BaseModule):
         content = HEADER + f"""[mysqld]
 bind-address = {s['bind_address']}
 port         = {s['port']}
+skip-networking = 0
 skip-name-resolve
 """
         return [FileChange(path=s["config_path"], content=content, reason="сетевые параметры MariaDB")]

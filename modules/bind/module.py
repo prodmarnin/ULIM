@@ -23,12 +23,35 @@ REV_FILE = "/var/named/ulim.zone.rev"
 HEADER = "# Управляется ULIM (linux-infra-manager). Не редактировать вручную.\n"
 
 
-def named_conf() -> str | None:
-    """Основной named.conf дистрибутива (ALT/Fedora или Debian)."""
-    for path in ("/etc/named.conf", "/etc/bind/named.conf.local", "/etc/named.conf.local"):
-        if Path(path).is_file():
-            return path
-    return None
+def named_layout() -> dict[str, str]:
+    """Пути named с учётом chroot.
+
+    ALT запускает named в chroot /var/lib/bind: и named.conf, и файлы зон
+    должны лежать внутри него, а include в конфиге указывает путь, видимый
+    изнутри chroot. Ключи zone_*/named_conf - «внутренние» пути,
+    prefix - корень chroot на хосте (хост-путь = prefix + внутренний).
+    """
+    chroot = Path("/var/lib/bind")
+    if (chroot / "etc" / "named.conf").is_file():
+        return {
+            "prefix": str(chroot),
+            "named_conf": "/etc/named.conf",
+            "zone_conf": "/etc/bind/ulim-zone.conf",
+            "zone_file": "/etc/bind/zone/ulim.zone.db",
+            "rev_file": "/etc/bind/zone/ulim.zone.rev",
+        }
+    conf = next(
+        (path for path in ("/etc/named.conf", "/etc/bind/named.conf.local", "/etc/named.conf.local")
+         if Path(path).is_file()),
+        "",
+    )
+    return {
+        "prefix": "",
+        "named_conf": conf,
+        "zone_conf": ZONE_CONF,
+        "zone_file": ZONE_FILE,
+        "rev_file": REV_FILE,
+    }
 
 
 def reverse_zone(network: ipaddress.IPv4Network) -> str | None:
@@ -86,7 +109,6 @@ class BindModule(BaseModule):
         "alt": ["bind"],
         "default": ["bind", "bind-utils"],
     }
-    config_paths = [ZONE_CONF, ZONE_FILE, REV_FILE]
     provides = ["dns"]
     ports = [(53, "udp"), (53, "tcp")]
     conflicts = ["dnsmasq"]
@@ -95,6 +117,18 @@ class BindModule(BaseModule):
     def __init__(self):
         # ALT: bind.service; Fedora/Debian: named
         self.service = self.detect_service("named", "bind")
+        layout = named_layout()
+        self.prefix = layout["prefix"]
+        self.named_conf = layout["named_conf"]
+        self.zone_conf = layout["zone_conf"]   # путь внутри named
+        self.zone_file = layout["zone_file"]
+        self.rev_file = layout["rev_file"]
+        self.config_paths = [self.host(path) for path in
+                             (self.zone_conf, self.zone_file, self.rev_file)]
+
+    def host(self, inside: str) -> str:
+        """Хост-путь для пути, видимого named (с учётом chroot)."""
+        return f"{self.prefix}{inside}"
 
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
         plan = ModulePlan(self.id, self.title)
@@ -128,12 +162,14 @@ class BindModule(BaseModule):
         plan.notes.append(f"Зона {domain}, сервер {address.address}")
         if plan.settings["reverse"]:
             plan.notes.append(f"Обратная зона: {plan.settings['reverse']}")
-        conf = named_conf()
-        if conf:
-            plan.notes.append(f"include \"{ZONE_CONF}\" будет добавлен в {conf}")
+        if self.named_conf:
+            plan.notes.append(f"include \"{self.zone_conf}\" будет добавлен в "
+                              f"{self.host(self.named_conf)}")
         else:
             plan.warnings.append(
-                f"named.conf не найден: подключите include \"{ZONE_CONF}\" вручную")
+                f"named.conf не найден: подключите include \"{self.zone_conf}\" вручную")
+        if self.prefix:
+            plan.notes.append(f"named работает в chroot {self.prefix}: файлы пишутся внутрь")
         plan.service_actions = ["enable", "restart"]
         return plan
 
@@ -145,35 +181,35 @@ class BindModule(BaseModule):
         network = ipaddress.ip_network(s["subnet"], strict=False)
         files = [
             FileChange(
-                path=ZONE_CONF,
+                path=self.host(self.zone_conf),
                 content=HEADER + f'''zone "{s['zone']}" {{
     type primary;
-    file "{ZONE_FILE}";
+    file "{self.zone_file}";
     allow-update {{ none; }};
 }};
 ''' + (f'''zone "{s['reverse']}" {{
     type primary;
-    file "{REV_FILE}";
+    file "{self.rev_file}";
     allow-update {{ none; }};
 }};
 ''' if s.get("reverse") else ""),
                 reason="фрагмент зон BIND",
             ),
             FileChange(
-                path=ZONE_FILE,
+                path=self.host(self.zone_file),
                 content=zone_records(s["zone"], s["hostname"], s["address"], serial),
                 reason="прямая зона",
             ),
         ]
         if s.get("reverse"):
             files.append(FileChange(
-                path=REV_FILE,
+                path=self.host(self.rev_file),
                 content=reverse_records(network, s["hostname"], s["address"], serial),
                 reason="обратная зона",
             ))
-        conf = named_conf()
-        if conf:
-            include = f'include "{ZONE_CONF}";'
+        if self.named_conf:
+            conf = self.host(self.named_conf)
+            include = f'include "{self.zone_conf}";'
             current = read_text(conf)
             if include not in current:
                 files.append(FileChange(
@@ -188,8 +224,9 @@ class BindModule(BaseModule):
         if not tool:
             return [CheckResult("named-checkzone", None, "bind-utils не установлены")]
         results = []
+        zone_paths = (self.host(self.zone_file), self.host(self.rev_file))
         for change in files:
-            if change.path not in (ZONE_FILE, REV_FILE):
+            if change.path not in zone_paths:
                 continue
             domain = zone_from_soa(change.content)
             with tempfile.NamedTemporaryFile("w", suffix=".db", delete=False) as fh:

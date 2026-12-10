@@ -18,11 +18,16 @@ class DockerModule(BaseModule):
     id = "docker"
     title = "Docker"
     description = "Контейнерный движок"
-    packages = {"dnf": ["moby-engine"], "apt": ["docker.io"], "default": ["docker"]}
-    service = "docker"
+    packages = {"dnf": ["moby-engine"], "apt": ["docker.io"],
+                # ALT: демона docker нет; docker CLI работает через podman
+                "alt": ["podman-docker", "docker-cli"], "default": ["docker"]}
     config_paths = [CONFIG]
     provides = ["containers"]
     topology_keys = ["ports", "services"]
+
+    def __init__(self):
+        # ALT: docker CLI эмулируется podman (podman.socket), демона docker нет
+        self.service = self.detect_service("docker", "podman.socket")
 
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
         plan = ModulePlan(self.id, self.title)
@@ -61,7 +66,7 @@ class DockerModule(BaseModule):
         from core.validation_engine import ValidationEngine
 
         validator = ValidationEngine()
-        results = [validator.service("docker")]
+        results = [validator.service(self.service)]
         if self.tool("docker"):
             out = self.run(["docker", "info", "--format", "{{.ServerVersion}}"], timeout=30)
             results.append(CheckResult("docker info", out.returncode == 0,

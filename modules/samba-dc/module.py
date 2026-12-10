@@ -60,12 +60,15 @@ class SambaDcModule(BaseModule):
         if Path(CONFIG).is_file() and Path(CONFIG).stat().st_size > 0:
             plan.warnings.append(f"{CONFIG} уже существует: перед provision он будет перемещён с бэкапом")
         running = [unit for unit in SAMBA_UNITS if view.service_active(unit)]
-        if running:
+        if running and not Path("/var/lib/samba/private/sam.ldb").exists():
             plan.conflicts.append(Conflict(
                 "samba-running", "critical",
                 f"Samba уже работает ({', '.join(running)}): сначала остановите "
                 "файловый сервер или не делайте DC",
             ))
+        elif running:
+            # это наш собственный DC: домен уже создан, повтор безопасен
+            plan.notes.append(f"Samba уже работает ({', '.join(running)}): домен создан, повтор безопасен")
         plan.warnings.append(
             "Без пароля администратора ничего не выполняется: --set samba-dc:admin_password=..."
         )

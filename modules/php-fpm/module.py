@@ -17,8 +17,18 @@ HEADER = "; Управляется ULIM (linux-infra-manager). Не редакт
 SOCKET = "/run/php-fpm/ulim.sock"
 
 
+def fpm_binary() -> str | None:
+    """Бинарь php-fpm (ALT: php8.3-fpm в /usr/sbin)."""
+    for name in ("php-fpm", "php8.3-fpm", "php8.2-fpm", "php8.1-fpm"):
+        path = glob.glob(f"/usr/sbin/{name}") + glob.glob(f"/usr/bin/{name}")
+        if path:
+            return path[0]
+    matches = sorted(glob.glob("/usr/sbin/php*-fpm"))
+    return matches[0] if matches else None
+
+
 def pool_dir() -> str:
-    for pattern in ("/etc/php-fpm.d", "/etc/php/*/fpm/pool.d"):
+    for pattern in ("/etc/php-fpm.d", "/etc/fpm*/php-fpm.d", "/etc/php/*/fpm/pool.d"):
         matches = glob.glob(pattern)
         if matches:
             return matches[0]
@@ -39,12 +49,14 @@ class PhpFpmModule(BaseModule):
     id = "php-fpm"
     title = "PHP-FPM"
     description = "Обработчик PHP для веб-сервера"
-    packages = {"dnf": ["php-fpm"], "apt": ["php-fpm"], "default": ["php-fpm"]}
-    service = "php-fpm"
+    packages = {"dnf": ["php-fpm"], "apt": ["php-fpm"],
+                "alt": ["php8.3-fpm-fcgi"], "default": ["php-fpm"]}
     provides = ["php"]
     topology_keys = ["ports"]
 
     def __init__(self):
+        # ALT: php8.3-fpm.service, Fedora/Debian: php-fpm
+        self.service = self.detect_service("php-fpm", "php8.3-fpm", "php8.2-fpm", "php8.1-fpm")
         self.config_paths = [f"{pool_dir()}/ulim.conf"]
 
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
@@ -84,7 +96,7 @@ pm.max_spare_servers = 3
         return [FileChange(path=s["config"], content=content, reason="пул PHP-FPM")]
 
     def validate_static(self, files: list[FileChange]) -> list[CheckResult]:
-        binary = self.tool("php-fpm")
+        binary = fpm_binary()
         if not binary:
             return [CheckResult("php-fpm -t", None, "php-fpm не установлен")]
         conf = next((f for f in files if f.path.endswith("ulim.conf")), None)
@@ -108,7 +120,7 @@ pm.max_spare_servers = 3
         from core.validation_engine import ValidationEngine
 
         validator = ValidationEngine()
-        results = [validator.service("php-fpm")]
+        results = [validator.service(self.service)]
         listen = ((plan.settings.get("listen") if plan else None) or "127.0.0.1:9000")
         if listen.startswith("unix:"):
             listen = listen[5:]

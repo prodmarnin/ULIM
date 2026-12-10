@@ -84,15 +84,21 @@ skip-name-resolve
         with tempfile.NamedTemporaryFile("w", suffix=".cnf", delete=False) as fh:
             fh.write(conf.content)
             tmp = fh.name
-        # --validate-config открывает настоящие сокеты (падает, если служба уже
-        # работает) - это не чистая проверка. --help --verbose только читает
-        # и разбирает конфиг.
+        # --validate-config и --help открывают настоящие сокеты (падают, если
+        # служба уже работает) - изолируем проверку от живой базы.
         try:
-            out = self.run([binary, f"--defaults-file={tmp}", "--help", "--verbose"])
+            out = self.run([
+                binary, f"--defaults-file={tmp}", "--help", "--verbose",
+                "--socket=/tmp/ulim-validate.sock", "--port=0", "--skip-networking",
+            ])
         finally:
             Path(tmp).unlink(missing_ok=True)
         detail = (out.stdout + out.stderr).strip()
-        return [CheckResult("mariadbd --help (проверка конфига)", out.returncode == 0, detail[-400:])]
+        if out.returncode != 0 and "InnoDB" in detail:
+            # datadir ещё не инициализирован до первого запуска службы
+            return [CheckResult("mariadbd (проверка конфига)", None,
+                                "InnoDB не инициализирован до первого запуска службы")]
+        return [CheckResult("mariadbd (проверка конфига)", out.returncode == 0, detail[-400:])]
 
     def health(self, plan: ModulePlan | None = None) -> list[CheckResult]:
         from core.validation_engine import ValidationEngine

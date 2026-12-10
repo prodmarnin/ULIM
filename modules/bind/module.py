@@ -15,7 +15,7 @@ import tempfile
 from pathlib import Path
 
 from core.topology import Conflict
-from modules.base import BaseModule, CheckResult, FileChange, ModulePlan
+from modules.base import BaseModule, CheckResult, FileChange, ModulePlan, read_text
 
 ZONE_CONF = "/etc/named/ulim-zone.conf"
 ZONE_FILE = "/var/named/ulim.zone.db"

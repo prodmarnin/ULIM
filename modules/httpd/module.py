@@ -28,7 +28,7 @@ class HttpdModule(BaseModule):
     def __init__(self):
         # имя юнита и каталог конфигов зависят от дистрибутива, а не от
         # менеджера пакетов: в ALT тоже apt-get, но httpd и /etc/httpd
-        self.service = self.detect_service("httpd", "apache2")
+        self.service = self.detect_service("httpd", "httpd2", "apache2")
         if self.service == "apache2":
             self.config_paths = ["/etc/apache2/conf-available/ulim.conf"]
         else:
@@ -51,7 +51,7 @@ class HttpdModule(BaseModule):
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
         plan = ModulePlan(self.id, self.title)
         owner = view.port_owner(80, "tcp")
-        if owner and owner not in ("httpd", "apache2"):
+        if owner and owner not in ("httpd", "httpd2", "apache2"):
             # Apache слушает 80 из дистрибутивного ports.conf: другой порт
             # невозможен без правки чужого конфига - честный критический конфликт
             plan.conflicts.append(Conflict(

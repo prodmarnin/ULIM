@@ -11,18 +11,27 @@ from tests.helpers import default_route, lan_iface, make_snapshot
 
 
 class TopologyTest(unittest.TestCase):
+    def setUp(self):
+        # Системный /etc/wireguard не читаем: тесты не должны зависеть от
+        # настроек реальной машины (VPN-подсети дают конфликты vpn-overlap).
+        self._wg = tempfile.TemporaryDirectory()
+        self.addCleanup(self._wg.cleanup)
+
+    def engine(self) -> TopologyEngine:
+        return TopologyEngine(wireguard_dir=Path(self._wg.name))
+
     def test_subnet_overlap_and_duplicate_ip(self):
         interfaces = {
             "eth0": lan_iface("eth0", "192.168.10.10"),
             "eth1": lan_iface("eth1", "192.168.10.10"),
         }
-        topology = TopologyEngine().build(make_snapshot(interfaces=interfaces))
+        topology = self.engine().build(make_snapshot(interfaces=interfaces))
         kinds = {c.kind for c in topology.conflicts}
         self.assertIn("subnet-overlap", kinds)
         self.assertIn("ip-duplicate", kinds)
 
     def test_no_conflict_for_single_subnet(self):
-        topology = TopologyEngine().build(
+        topology = self.engine().build(
             make_snapshot(interfaces={"eth0": lan_iface("eth0", "192.168.10.10")})
         )
         self.assertEqual(topology.conflicts, [])
@@ -32,7 +41,7 @@ class TopologyTest(unittest.TestCase):
             interfaces={"eth0": lan_iface("eth0")},
             listeners=[Listener("udp", "0.0.0.0", 67, "dhcpd")],
         )
-        topology = TopologyEngine().build(snapshot)
+        topology = self.engine().build(snapshot)
         self.assertIn("dhcp-conflict", {c.kind for c in topology.conflicts})
 
     def test_route_conflict_two_defaults(self):
@@ -40,7 +49,7 @@ class TopologyTest(unittest.TestCase):
             interfaces={"eth0": lan_iface("eth0"), "eth1": lan_iface("eth1", "10.0.0.5")},
             routes=[default_route("192.168.10.1", "eth0"), default_route("10.0.0.1", "eth1")],
         )
-        topology = TopologyEngine().build(snapshot)
+        topology = self.engine().build(snapshot)
         self.assertIn("route-conflict", {c.kind for c in topology.conflicts})
 
     def test_vpn_overlap_with_local_subnet(self):
@@ -66,13 +75,13 @@ class TopologyTest(unittest.TestCase):
         self.assertIn("конфиг", vpn.label)
 
     def test_interface_is_confirmed(self):
-        topology = TopologyEngine().build(
+        topology = self.engine().build(
             make_snapshot(interfaces={"eth0": lan_iface("eth0")})
         )
         self.assertEqual(topology.nodes["iface:eth0"].confidence, CONFIRMED)
 
     def test_refresh_reports_changes(self):
-        engine = TopologyEngine()
+        engine = self.engine()
         first = engine.build(make_snapshot(interfaces={"eth0": lan_iface("eth0", "192.168.10.10")}))
         second, changed = engine.refresh(
             make_snapshot(interfaces={"eth0": lan_iface("eth0", "192.168.10.20")})
@@ -82,8 +91,8 @@ class TopologyTest(unittest.TestCase):
 
     def test_fingerprint_stable(self):
         snapshot = make_snapshot(interfaces={"eth0": lan_iface("eth0")})
-        a = TopologyEngine().build(snapshot)
-        b = TopologyEngine().build(snapshot)
+        a = self.engine().build(snapshot)
+        b = self.engine().build(snapshot)
         self.assertEqual(a.fingerprint, b.fingerprint)
 
     def test_service_listener_assumed_link(self):
@@ -91,7 +100,7 @@ class TopologyTest(unittest.TestCase):
             listeners=[Listener("tcp", "0.0.0.0", 80, "nginx")],
             services={"nginx.service": NetService("nginx.service", True, "running", "nginx")},
         )
-        topology = TopologyEngine().build(snapshot)
+        topology = self.engine().build(snapshot)
         listener = topology.nodes["listener:tcp:80"]
         self.assertEqual(listener.confidence, ASSUMED)
         self.assertIn("service:nginx.service", listener.edges)

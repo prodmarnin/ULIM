@@ -60,6 +60,8 @@ class SystemInfo:
     arch: str
     package_manager: str
     initialized_systemd: bool = False
+    distro_like: tuple[str, ...] = ()
+    distro_family: str = "unknown"
 
     @property
     def label(self) -> str:
@@ -85,21 +87,52 @@ def detect_package_manager() -> str:
     """Основной менеджер пакетов (см. core/packaging.py): apt, dnf, ..."""
     from core.packaging import detect_manager  # без цикла импорта
 
-    manager = detect_manager()
+    rel = _os_release()
+    manager = detect_manager(
+        distro_id=rel.get("ID", ""),
+        distro_like=rel.get("ID_LIKE", "").split(),
+    )
     return manager.id if manager else ""
+
+
+_DISTRO_FAMILIES = {
+    "alt": {"alt", "altlinux"},
+    "debian": {"debian", "ubuntu", "linuxmint", "astra", "pop", "raspbian", "devuan", "kali", "elementary", "zorin"},
+    "redhat": {"fedora", "rhel", "redhat", "centos", "rocky", "almalinux", "ol", "oracle", "scientific"},
+    "suse": {"suse", "opensuse", "opensuse-leap", "opensuse-tumbleweed", "sled", "sles"},
+    "arch": {"arch", "archlinux", "manjaro", "endeavouros", "artix"},
+    "alpine": {"alpine"},
+    "void": {"void"},
+    "solus": {"solus"},
+    "gentoo": {"gentoo", "funtoo"},
+}
+
+
+def distro_family(distro_id: str, distro_like: tuple[str, ...] | list[str] = ()) -> str:
+    """Определить семейство по ID и ID_LIKE, не выводя его из менеджера пакетов."""
+    candidates = [distro_id.strip().lower(), *(item.strip().lower() for item in distro_like)]
+    for candidate in candidates:
+        for family, ids in _DISTRO_FAMILIES.items():
+            if candidate in ids:
+                return family
+    return "unknown"
 
 
 def detect_system() -> SystemInfo:
     rel = _os_release()
+    distro_id = rel.get("ID", "")
+    distro_like = tuple(rel.get("ID_LIKE", "").split())
     return SystemInfo(
         hostname=platform.node(),
-        distro_id=rel.get("ID", ""),
+        distro_id=distro_id,
         distro_name=rel.get("NAME", ""),
         version=rel.get("VERSION_ID", ""),
         kernel=platform.release(),
         arch=platform.machine(),
         package_manager=detect_package_manager(),
         initialized_systemd=Path("/run/systemd/system").is_dir(),
+        distro_like=distro_like,
+        distro_family=distro_family(distro_id, distro_like),
     )
 
 
@@ -121,7 +154,8 @@ def _distro_id_cached() -> str:
 
 def is_debian_family() -> bool:
     """Дистрибутив из семейства Debian (там другие имена systemd-юнитов)."""
-    return _distro_id_cached() in DEBIAN_FAMILY
+    rel = _os_release()
+    return distro_family(rel.get("ID", ""), rel.get("ID_LIKE", "").split()) == "debian"
 
 
 def which(name: str) -> str | None:

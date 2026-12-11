@@ -51,7 +51,7 @@ def load_inventory(path: str | Path) -> list[Node]:
     path = Path(path)
     if not path.is_file():
         return []
-    parser = configparser.ConfigParser()
+    parser = configparser.ConfigParser(interpolation=None)
     try:
         parser.read(path, encoding="utf-8")
     except (configparser.Error, UnicodeDecodeError) as exc:
@@ -72,8 +72,16 @@ def load_inventory(path: str | Path) -> list[Node]:
             secrets_found = True
         try:
             port = int(data.get("port", "22") or 22)
-        except ValueError:
+            if not 1 <= port <= 65535:
+                raise ValueError("порт должен быть в диапазоне 1..65535")
+        except ValueError as exc:
+            log.warning("некорректный порт в %s [%s]: %s; используется 22", path, section, exc)
             port = 22
+        try:
+            become = data.getboolean("become", fallback=False)
+        except ValueError:
+            log.warning("некорректное значение become в %s [%s]; используется false", path, section)
+            become = False
         nodes.append(Node(
             name=section.split(":", 1)[1].strip(),
             host=host,
@@ -81,7 +89,7 @@ def load_inventory(path: str | Path) -> list[Node]:
             port=port,
             key=data.get("key", "").strip(),
             password=password,
-            become=data.getboolean("become", fallback=False),
+            become=become,
         ))
     _check_permissions(path, secrets_found)
     return nodes

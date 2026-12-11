@@ -36,23 +36,42 @@ def find_free_range(
     адресами, шлюзом и соседями из ARP. Возвращает (start, end) или None.
     """
     import ipaddress
-
-    hosts = list(network.hosts())
-    if not hosts:
+    if size <= 0:
         return None
-    size = min(size, len(hosts))
-    reserved_ips = set()
+
+    # Не материализуем все адреса: для сети /8 это миллионы объектов, для
+    # IPv6 число адресов вообще не влезает в обычную последовательность.
+    if network.version == 4 and network.prefixlen < 31:
+        first = int(network.network_address) + 1
+        last = int(network.broadcast_address) - 1
+    elif network.version == 4:
+        first = int(network.network_address)
+        last = int(network.broadcast_address)
+    else:
+        first = int(network.network_address) + 1
+        last = int(network.broadcast_address)
+    count = last - first + 1
+    if count <= 0:
+        return None
+    size = min(size, count)
+    reserved_ips: set[int] = set()
     for text in reserved:
         try:
             ip = ipaddress.ip_address(text)
         except ValueError:
             continue
-        if ip.version == 4 and ip in network:
-            reserved_ips.add(ip)
-    for end in range(len(hosts) - 1, size - 2, -1):
-        block = hosts[end - size + 1:end + 1]
-        if not any(ip in reserved_ips for ip in block):
-            return block[0], block[-1]
+        if ip.version == network.version and ip in network:
+            reserved_ips.add(int(ip))
+    start = last - size + 1
+    while start >= first:
+        end = start + size - 1
+        conflicts = [ip for ip in reserved_ips if start <= ip <= end]
+        if not conflicts:
+            import ipaddress
+            return ipaddress.ip_address(start), ipaddress.ip_address(end)
+        # Перепрыгиваем все старты, чьи блоки всё ещё пересекали нижний
+        # конфликтующий адрес.
+        start = min(conflicts) - size
     return None
 
 
@@ -105,6 +124,9 @@ class CommandAction:
     argv: list[str]
     rollback_argv: list[str] = field(default_factory=list)
     check_argv: list[str] = field(default_factory=list)
+    # Дополнительные обратные команды для одного действия. Выполняются сразу
+    # после rollback_argv, в указанном порядке.
+    rollback_argvs: list[list[str]] = field(default_factory=list)
 
 
 @dataclass
@@ -121,6 +143,8 @@ class ModulePlan:
     files: list[FileChange] = field(default_factory=list)
     commands: list[CommandAction] = field(default_factory=list)
     service_actions: list[str] = field(default_factory=list)  # enable/restart
+    # Некоторые команды требуют уже запущенную службу (например, firewall-cmd).
+    start_service_before_commands: bool = False
     packages: list[str] = field(default_factory=list)
     # заполняется ядром при применении
     topology_fingerprint: str = ""
@@ -186,16 +210,18 @@ class BaseModule:
     consumes_planned_ports: bool = False
 
     def packages_for(self, pm: str | None = None) -> list[str]:
-        from core.system import detect_system, is_debian_family
+        from core.system import detect_system
 
-        pm = pm or detect_system().package_manager
-        names = self.packages.get(pm)
-        if pm == "apt" and not is_debian_family():
-            # ALT Linux: apt-get есть, но база пакетов RPM и имена свои
-            # (bind вместо bind9, dhcp-server вместо isc-dhcp-server).
-            # Ключ «alt» переопределяет точечно, остальное остаётся как в apt.
-            names = self.packages.get("alt") or names
-        return list(names or self.packages.get("default") or [])
+        system = detect_system()
+        pm = pm or system.package_manager
+        # У модуля могут быть точные имена пакетов для конкретного дистрибутива,
+        # семейства (например, redhat) или менеджера. Ищем от самого точного
+        # к общему; ALT сохраняет свои overrides даже при наличии apt-get.
+        keys = (system.distro_id.lower(), system.distro_family, pm)
+        for key in dict.fromkeys(keys):
+            if key and key in self.packages:
+                return list(self.packages[key])
+        return list(self.packages.get("default") or [])
 
     # -- состояние ---------------------------------------------------
     # Кэш статуса: TUI перерисовывает списки на каждое нажатие клавиши, а

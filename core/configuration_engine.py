@@ -48,7 +48,8 @@ class ChangeSet:
             lines.append("  Команды:")
             lines += [f"    - {c.description}" for c in self.commands]
         if self.module.service:
-            lines.append(f"  Служба: {self.module.service} (перезапуск)")
+            actions = self.plan.service_actions or ["enable", "restart"]
+            lines.append(f"  Служба: {self.module.service} ({', '.join(actions)})")
         for conflict in self.plan.conflicts:
             lines.append(f"  ! [{conflict.severity}] {conflict.message}")
         return "\n".join(lines)

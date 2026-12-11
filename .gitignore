@@ -5,3 +5,4 @@ out/
 .pytest_cache/
 *.log
 conf/inventory.conf
+conf/proxmox.conf

@@ -10,7 +10,8 @@ from core.backup import BackupManager
 from core.configuration_engine import ChangeSet
 from core.deployment_engine import DeploymentEngine
 from core.validation_engine import ValidationEngine
-from modules.base import BaseModule, CheckResult, FileChange, ModulePlan
+from core.topology import Conflict
+from modules.base import BaseModule, CheckResult, CommandAction, FileChange, ModulePlan
 
 
 class DeployModule(BaseModule):
@@ -60,6 +61,7 @@ class ServiceEnableFallbackTest(unittest.TestCase):
         module = DeployModule("svc")
         module.service = "keepalived"
         plan = ModulePlan(module_id="svc", title="svc")
+        plan.service_actions = ["enable", "restart"]
         changeset = ChangeSet(module=module, plan=plan, files=[], commands=[])
         calls: list[list[str]] = []
 
@@ -83,6 +85,84 @@ class ServiceEnableFallbackTest(unittest.TestCase):
             result = engine.apply([changeset], confirm=lambda text: True)
         self.assertTrue(result.ok, result.messages)
         self.assertTrue(any(argv[:2] == ["systemctl", "start"] for argv in calls))
+
+    def test_enable_only_does_not_restart_active_service(self):
+        import subprocess
+
+        module = DeployModule("firewall")
+        module.service = "firewalld"
+        plan = ModulePlan(module_id="firewall", title="firewall", service_actions=["enable"])
+        changeset = ChangeSet(
+            module=module, plan=plan, files=[],
+            commands=[CommandAction("add runtime rule", ["firewall-cmd", "--add-port", "80/tcp"])],
+        )
+        calls: list[list[str]] = []
+
+        def fake_run(argv, timeout=None, **kw):  # noqa: ARG001
+            calls.append(list(argv))
+            if argv[:2] in (["systemctl", "is-active"], ["systemctl", "is-enabled"]):
+                return subprocess.CompletedProcess(argv, 0, "active\n", "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch("core.deployment_engine.run", side_effect=fake_run), \
+                patch("core.deployment_engine.is_root", return_value=True), \
+                patch.object(ValidationEngine, "module_health", return_value=[]):
+            engine = DeploymentEngine(
+                BackupManager(root=Path(tmp) / "backups", stamp="t"),
+                ValidationEngine(), None, dry_run=False,
+            )
+            result = engine.apply([changeset], confirm=lambda text: True)
+        self.assertTrue(result.ok, result.messages)
+        self.assertFalse(any(argv[:2] == ["systemctl", "restart"] for argv in calls))
+
+    def test_service_starts_before_commands_and_stops_on_failure(self):
+        import subprocess
+
+        module = DeployModule("firewall")
+        module.service = "firewalld"
+        plan = ModulePlan(
+            module_id="firewall", title="firewall", service_actions=["enable"],
+            start_service_before_commands=True,
+        )
+        changeset = ChangeSet(
+            module=module, plan=plan, files=[],
+            commands=[CommandAction("add rule", ["firewall-cmd", "--add-port", "80/tcp"])],
+        )
+        calls: list[list[str]] = []
+        active = False
+
+        def fake_run(argv, timeout=None, **kw):  # noqa: ARG001
+            nonlocal active
+            calls.append(list(argv))
+            if argv[:2] == ["systemctl", "is-active"]:
+                return subprocess.CompletedProcess(argv, 0 if active else 3,
+                                                   "active\n" if active else "inactive\n", "")
+            if argv[:2] == ["systemctl", "start"]:
+                active = True
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if argv[:2] == ["systemctl", "stop"]:
+                active = False
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if argv[0] == "firewall-cmd":
+                return subprocess.CompletedProcess(argv, 1, "", "daemon not running")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch("core.deployment_engine.run", side_effect=fake_run), \
+                patch("core.deployment_engine.is_root", return_value=True):
+            engine = DeploymentEngine(
+                BackupManager(root=Path(tmp) / "backups", stamp="t"),
+                ValidationEngine(), None, dry_run=False,
+            )
+            result = engine.apply([changeset], confirm=lambda text: True)
+        self.assertFalse(result.ok)
+        self.assertTrue(result.rolled_back)
+        self.assertFalse(active)
+        self.assertLess(calls.index(["systemctl", "start", "firewalld"]),
+                        calls.index(["firewall-cmd", "--add-port", "80/tcp"]))
+        self.assertLess(calls.index(["firewall-cmd", "--add-port", "80/tcp"]),
+                        calls.index(["systemctl", "stop", "firewalld"]))
 
 
 class DeploymentTest(unittest.TestCase):
@@ -114,12 +194,46 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual(self.file_a.read_text(encoding="utf-8"), "old-a\n")
         self.assertEqual(self.file_b.read_text(encoding="utf-8"), "old-b\n")
 
+    def test_unexpected_prepare_error_rolls_back_prior_changes(self):
+        class BrokenPrepare(DeployModule):
+            def prepare_apply(self, plan):
+                raise RuntimeError("unexpected prepare failure")
+
+        good = make_changeset(DeployModule("good"), self.file_a, "new-a\n")
+        bad = make_changeset(BrokenPrepare("broken"), self.file_b, "new-b\n")
+        result = self._apply([good, bad])
+        self.assertFalse(result.ok)
+        self.assertTrue(result.rolled_back)
+        self.assertEqual(self.file_a.read_text(encoding="utf-8"), "old-a\n")
+
     def test_rollback_on_health_failure(self):
         bad = make_changeset(DeployModule("bad-health", health_fail=True), self.file_a, "new-a\n")
         result = self._apply([bad])
         self.assertFalse(result.ok)
         self.assertTrue(result.rolled_back)
         self.assertEqual(self.file_a.read_text(encoding="utf-8"), "old-a\n")
+
+    def test_rollback_runs_grouped_inverse_commands_in_order(self):
+        module = DeployModule("bad-health", health_fail=True)
+        changeset = make_changeset(module, self.file_a, "old-a\n")
+        changeset.commands = [CommandAction(
+            "multi-step operation", ["do"],
+            rollback_argv=["undo", "first"],
+            rollback_argvs=[["undo", "second"], ["undo", "third"]],
+        )]
+        calls: list[list[str]] = []
+
+        def fake_run(argv, timeout=None, **kw):  # noqa: ARG001
+            calls.append(list(argv))
+            return __import__("subprocess").CompletedProcess(argv, 0, "", "")
+
+        engine = DeploymentEngine(self.backup, ValidationEngine(), None, dry_run=False)
+        with patch("core.deployment_engine.run", side_effect=fake_run), \
+                patch("core.deployment_engine.is_root", return_value=True):
+            result = engine.apply([changeset], confirm=lambda text: True)
+        self.assertFalse(result.ok)
+        self.assertTrue(result.rolled_back)
+        self.assertEqual(calls, [["do"], ["undo", "first"], ["undo", "second"], ["undo", "third"]])
 
     def test_success_writes_files(self):
         good = make_changeset(DeployModule("good"), self.file_a, "new-a\n")
@@ -143,6 +257,15 @@ class DeploymentTest(unittest.TestCase):
             result = engine.apply([good], confirm=lambda text: False)
         self.assertFalse(result.ok)
         self.assertEqual(self.file_a.read_text(encoding="utf-8"), "old-a\n")
+
+    def test_critical_plan_conflict_blocks_direct_engine_apply(self):
+        changeset = make_changeset(DeployModule("blocked"), self.file_a, "changed\n")
+        changeset.plan.conflicts.append(Conflict("test", "critical", "unsafe plan"))
+        result = self._apply([changeset])
+        self.assertFalse(result.ok)
+        self.assertFalse(result.rolled_back)
+        self.assertEqual(self.file_a.read_text(encoding="utf-8"), "old-a\n")
+        self.assertIn("unsafe plan", result.messages[0])
 
 
 if __name__ == "__main__":

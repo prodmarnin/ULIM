@@ -12,6 +12,7 @@ shell на удалённой стороне для перенаправлени
 from __future__ import annotations
 
 import os
+import ipaddress
 import shlex
 import subprocess
 from pathlib import Path
@@ -54,7 +55,13 @@ class RemoteHost:
             argv += ["-i", os.path.expanduser(self.node.key)]
         if not self.node.password:
             argv += ["-o", "BatchMode=yes"]
-        argv += [str(local), f"{self.node.target}:{remote_dir}/"]
+        target = self.node.target
+        try:
+            if ipaddress.ip_address(self.node.host.split("%", 1)[0]).version == 6:
+                target = f"{self.node.user}@[{self.node.host}]"
+        except ValueError:
+            pass
+        argv += [str(local), f"{target}:{remote_dir}/"]
         if self.node.password:
             return ["sshpass", "-e", *argv]
         return argv
@@ -91,9 +98,12 @@ class RemoteHost:
 
     def sudo_prefix(self) -> str:
         """Префикс для команд, требующих root на удалённой машине."""
-        if self.node.user == "root":
+        if self.node.user == "root" or not self.node.become:
             return ""
-        if self.node.password or self.node.become:
+        # become разрешает повышение привилегий, но пароль sudo известен
+        # только если задан пароль узла. Без него sudo -S немедленно получал
+        # EOF и срывал деплой; для ключевого входа используем NOPASSWD-проверку.
+        if self.node.password:
             return "sudo -S -p '' "
         return "sudo -n "
 

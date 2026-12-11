@@ -199,7 +199,10 @@ class ValidationEngine:
                     return CheckResult(f"HTTP {url}", ok, f"{resp.status}, {len(body)} байт")
             except urllib.error.HTTPError as exc:
                 # сервер ответил: 404/503 значит «служба жива, но страницы нет»
-                return CheckResult(f"HTTP {url}", accept_any, f"{exc.code} {exc.reason}")
+                try:
+                    return CheckResult(f"HTTP {url}", accept_any, f"{exc.code} {exc.reason}")
+                finally:
+                    exc.close()
             except (urllib.error.URLError, OSError) as exc:
                 return CheckResult(f"HTTP {url}", False, str(exc))
 

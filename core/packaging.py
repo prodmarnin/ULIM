@@ -89,10 +89,43 @@ def detect_managers() -> list[PackageManager]:
     return [manager for manager in MANAGERS if _which(manager.binary)]
 
 
-def detect_manager() -> PackageManager | None:
-    """Основной менеджер: первый по приоритету (apt → dnf → yum → ...)."""
-    managers = detect_managers()
-    return managers[0] if managers else None
+def detect_manager(
+    *,
+    distro_id: str = "",
+    distro_like: list[str] | tuple[str, ...] = (),
+    available: list[str] | None = None,
+) -> PackageManager | None:
+    """Выбрать нативный менеджер с учётом дистрибутива.
+
+    На некоторых образах установлено несколько пакетных инструментов. Выбор
+    по фиксированному глобальному порядку мог, например, принять dnf в Ubuntu
+    или apt-get в ALT за основной менеджер. ID/ID_LIKE задаёт предпочтение;
+    остальные реально найденные инструменты остаются безопасным запасным вариантом.
+    `available` принимает имена бинарников из удалённого read-only обнаружения.
+    """
+    managers = detect_managers() if available is None else [
+        manager for manager in MANAGERS
+        if manager.binary in set(available)
+    ]
+    if not managers:
+        return None
+
+    from core.system import distro_family
+
+    family = distro_family(distro_id, distro_like)
+    preference = {
+        "alt": ("apt", "dnf", "yum", "rpm"),
+        "debian": ("apt", "dpkg", "dnf", "yum"),
+        "redhat": ("dnf", "yum", "apt", "zypper"),
+        "suse": ("zypper", "dnf", "yum", "apt"),
+        "arch": ("pacman", "apt", "dnf"),
+        "alpine": ("apk", "apt", "dnf"),
+        "void": ("xbps", "apt", "dnf"),
+        "solus": ("eopkg", "apt", "dnf"),
+        "gentoo": ("emerge", "apt", "dnf"),
+    }.get(family, ("apt", "dnf", "yum", "pacman", "zypper", "apk", "xbps", "eopkg", "emerge"))
+    by_id = {manager.id: manager for manager in managers}
+    return next((by_id[item] for item in preference if item in by_id), managers[0])
 
 
 def _run(argv: list[str], timeout: float = 600.0) -> subprocess.CompletedProcess:

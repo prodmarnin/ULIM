@@ -18,18 +18,29 @@ from modules.base import BaseModule, CheckResult, FileChange, ModulePlan, read_t
 HEADER = "# Управляется ULIM (linux-infra-manager). Не редактировать вручную.\n"
 
 
-def nginx_include_dir() -> str:
+def nginx_include_dir(conf_text: str | None = None, family: str | None = None) -> str:
     """Каталог include, который находится внутри http{} nginx.conf.
 
     ALT подключает modules-enabled.d на верхнем уровне (там нельзя server),
-    а conf-enabled.d — внутри http{}; Fedora подключает conf.d внутри http{}.
+    conf-enabled.d — тоже на верхнем уровне, а sites-enabled.d — внутри http{};
+    Fedora подключает conf.d внутри http{}.
+
+    Если nginx ещё не установлен (nginx.conf нет), каталог выбирается по
+    семейству дистрибутива: на ALT это sites-enabled.d, иначе conf.d.
     """
-    text = read_text("/etc/nginx/nginx.conf")
+    text = read_text("/etc/nginx/nginx.conf") if conf_text is None else conf_text
+    if family is None:
+        from core.system import detect_system
+
+        family = detect_system().distro_family
     http_pos = text.find("http {")
-    scope = text[http_pos:] if http_pos >= 0 else text
+    scope = text[http_pos:] if http_pos >= 0 else ""
     for match in re.findall(r"include\s+(\S+?)/\*\.conf", scope):
-        if Path(match).is_dir():
-            return match
+        # каталог может появиться только с пакетом nginx, но включён он уже
+        # в конфиг, поэтому пишем именно туда
+        return match
+    if family == "alt":
+        return "/etc/nginx/sites-enabled.d"
     for candidate in (
         "/etc/nginx/conf.d",
         "/etc/nginx/conf-enabled.d",

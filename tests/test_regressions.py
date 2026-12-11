@@ -165,10 +165,25 @@ class DiskSafetyTest(unittest.TestCase):
 
         plan = ModulePlan(module_id="raid", title="RAID")
         plan.settings["free_disks"] = ["/dev/sdb"]
-        with patch.object(raid, "run", side_effect=lambda argv, **kw: completed(argv, 0, "")):
+        with patch.object(raid, "free_disks", return_value=["/dev/sdb"]), \
+             patch.object(raid, "run", side_effect=lambda argv, **kw: completed(argv, 0, "")):
             safe = raid.safe_disks(plan, ["/dev/sdb", "/dev/sda"])
         self.assertEqual(safe, ["/dev/sdb"])
         self.assertTrue(any("/dev/sda" in w for w in plan.warnings))
+
+    def test_lsblk_failure_fails_closed(self):
+        from modules.raid import module as raid
+
+        with patch.object(raid, "run", return_value=completed(
+                ["lsblk"], 1, '{"blockdevices":[{"name":"sdb","type":"disk"}]}')):
+            self.assertEqual(raid.free_disks(), [])
+
+    def test_null_mountpoints_are_not_treated_as_mounted(self):
+        from modules.raid import module as raid
+
+        payload = '{"blockdevices":[{"name":"sdb","type":"disk","mountpoints":[null]}]}'
+        with patch.object(raid, "run", return_value=completed(["lsblk"], 0, payload)):
+            self.assertEqual(raid.free_disks(), ["/dev/sdb"])
 
 
 class SssdRenderTest(unittest.TestCase):

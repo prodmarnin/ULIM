@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 import shlex
 import socket
 import subprocess
@@ -33,6 +34,7 @@ from core.network_discovery import (
 )
 from core.remote import RemoteHost
 from core.system import SystemInfo, run
+from core.packaging import detect_manager
 
 # Один SSH-сеанс: все команды discovery с маркерами разделов.
 REMOTE_SCRIPT = r"""
@@ -40,7 +42,8 @@ echo "===os"; cat /etc/os-release 2>/dev/null
 echo "===hostname"; hostname 2>/dev/null
 echo "===kernel"; uname -r 2>/dev/null
 echo "===arch"; uname -m 2>/dev/null
-echo "===pm"; (command -v dnf || command -v apt-get || command -v pacman || command -v zypper) 2>/dev/null
+echo "===pm"; for p in apt-get dnf yum pacman zypper apk xbps-install eopkg emerge; do command -v "$p" 2>/dev/null; done
+echo "===systemd"; test -d /run/systemd/system && echo true || echo false
 echo "===addr"; ip -j addr show 2>/dev/null
 echo "===link"; ip -d -j link show 2>/dev/null
 echo "===route4"; ip -4 -j route show table all 2>/dev/null
@@ -79,25 +82,33 @@ def parse_os_release_text(text: str) -> dict[str, str]:
     return data
 
 
-def _package_manager(text: str) -> str:
-    first = next((line.strip() for line in text.splitlines() if line.strip()), "")
-    name = Path(first).name if first else ""
-    return "apt" if name == "apt-get" else name
+def _package_manager(text: str, distro_id: str = "", distro_like: tuple[str, ...] = ()) -> str:
+    available = [Path(line.strip()).name for line in text.splitlines() if line.strip()]
+    manager = detect_manager(
+        distro_id=distro_id, distro_like=distro_like, available=available,
+    )
+    return manager.id if manager else ""
 
 
 def parse_remote_bundle(text: str) -> Snapshot:
     """Собрать Snapshot удалённой машины из вывода REMOTE_SCRIPT."""
     parts = split_bundle(text)
     osrel = parse_os_release_text(parts.get("os", ""))
+    distro_id = osrel.get("ID", "")
+    distro_like = tuple(osrel.get("ID_LIKE", "").split())
+    from core.system import distro_family
+
     system = SystemInfo(
         hostname=parts.get("hostname", "").strip(),
-        distro_id=osrel.get("ID", ""),
+        distro_id=distro_id,
         distro_name=osrel.get("NAME", ""),
         version=osrel.get("VERSION_ID", ""),
         kernel=parts.get("kernel", "").strip(),
         arch=parts.get("arch", "").strip(),
-        package_manager=_package_manager(parts.get("pm", "")),
-        initialized_systemd=True,
+        package_manager=_package_manager(parts.get("pm", ""), distro_id, distro_like),
+        initialized_systemd=parts.get("systemd", "").strip().lower() == "true",
+        distro_like=distro_like,
+        distro_family=distro_family(distro_id, distro_like),
     )
     interfaces = enrich_interfaces(
         parse_addr_json(parts.get("addr", "")),
@@ -288,12 +299,6 @@ def deploy_module(
     if check.returncode != 0:
         return subprocess.CompletedProcess([], 127, "", "python3 не найден на узле")
 
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    remote_dir = f"/tmp/ulim-deploy-{stamp}"
-    made = remote.run(f"mkdir -p {shlex.quote(remote_dir)}", timeout=15)
-    if made.returncode != 0:
-        return made
-
     with tempfile.TemporaryDirectory(prefix="ulim-pack-") as tmp:
         archive = Path(tmp) / "ulim.tar.gz"
         # Через core.system.run: правило «внешние команды только там», к тому же
@@ -303,32 +308,51 @@ def deploy_module(
         # уезжает в /tmp на каждой машине (секреты не должны покидать хост).
         tar = run(
             ["tar", "-C", str(project_root), "--exclude=.git", "--exclude=__pycache__",
-             "--exclude=*.pyc", "--exclude=conf/inventory.conf",
+             "--exclude=*.pyc", "--exclude=conf/*.conf",
              "-czf", str(archive), *PROJECT_FILES],
             timeout=120,
         )
         if tar.returncode != 0:
             return subprocess.CompletedProcess(tar.args, tar.returncode, tar.stdout, tar.stderr)
-        copied = remote.copy(archive, remote_dir, timeout=120)
-        if copied.returncode != 0:
-            return copied
-
-    unpack = remote.run(
-        f"cd {shlex.quote(remote_dir)} && tar xzf ulim.tar.gz && rm -f ulim.tar.gz", timeout=60
-    )
-    if unpack.returncode != 0:
-        return unpack
-
-    if dry_run:
-        command = (
-            f"cd {shlex.quote(remote_dir)} && "
-            f"python3 bin/ulim apply {shlex.quote(module_id)} --yes --dry-run"
-        )
-        return remote.run(command, timeout=timeout)
-
-    prefix = remote.sudo_prefix()
-    command = (
-        f"cd {shlex.quote(remote_dir)} && "
-        f"{prefix}python3 bin/ulim apply {shlex.quote(module_id)} --yes"
-    )
-    return remote.run(command, timeout=timeout, input_text=remote.sudo_input())
+        made = remote.run("mktemp -d /tmp/ulim-deploy.XXXXXX", timeout=15)
+        if made.returncode != 0:
+            return made
+        remote_dir = made.stdout.strip().splitlines()[-1] if made.stdout.strip() else ""
+        if not re.fullmatch(r"/tmp/ulim-deploy\.[A-Za-z0-9]{6}", remote_dir):
+            return subprocess.CompletedProcess(made.args, 1, made.stdout,
+                                                "узел вернул некорректный временный каталог")
+        result = subprocess.CompletedProcess([], 1, "", "развёртывание не запущено")
+        try:
+            copied = remote.copy(archive, remote_dir, timeout=120)
+            if copied.returncode != 0:
+                result = copied
+            else:
+                unpack = remote.run(
+                    f"cd {shlex.quote(remote_dir)} && tar xzf ulim.tar.gz && rm -f ulim.tar.gz",
+                    timeout=60,
+                )
+                if unpack.returncode != 0:
+                    result = unpack
+                elif dry_run:
+                    command = (
+                        f"cd {shlex.quote(remote_dir)} && "
+                        f"python3 bin/ulim apply {shlex.quote(module_id)} --yes --dry-run"
+                    )
+                    result = remote.run(command, timeout=timeout)
+                else:
+                    prefix = remote.sudo_prefix()
+                    command = (
+                        f"cd {shlex.quote(remote_dir)} && "
+                        f"{prefix}python3 bin/ulim apply {shlex.quote(module_id)} --yes"
+                    )
+                    result = remote.run(command, timeout=timeout, input_text=remote.sudo_input())
+        finally:
+            cleanup = remote.run(f"rm -rf -- {shlex.quote(remote_dir)}", timeout=30)
+            if cleanup.returncode != 0:
+                detail = (cleanup.stderr or cleanup.stdout).strip()[:300]
+                if result.returncode == 0:
+                    result = subprocess.CompletedProcess(result.args, cleanup.returncode,
+                                                        result.stdout, detail or "не удалось удалить временный каталог")
+                else:
+                    result.stderr = (result.stderr + "\n" + (detail or "не удалось удалить временный каталог")).strip()
+        return result

@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import ipaddress
+import subprocess
 import unittest
+from dataclasses import replace
+from unittest.mock import patch
 
 from core.dependency_manager import DependencyCycle, DependencyManager
 from core.network_discovery import Interface, Listener, NetService
 from core.topology import TopologyEngine, TopologyView
 from modules.base import BaseModule
 from modules.dnsmasq.module import DnsmasqModule, find_free_range
-from modules.nginx.module import NginxModule, pick_web_port
+from modules.nginx.module import NginxModule, nginx_include_dir, pick_web_port
 from modules.ufw.module import UfwModule
 from modules.wireguard.module import WireguardModule
 from tests.helpers import default_route, lan_iface, make_snapshot
@@ -46,6 +49,15 @@ class DhcpRangeTest(unittest.TestCase):
         net = ipaddress.ip_network("10.0.0.0/30")
         result = find_free_range(net, set(), size=100)
         self.assertIsNotNone(result)
+
+    def test_large_network_does_not_materialize_hosts(self):
+        net = ipaddress.ip_network("10.0.0.0/8")
+        result = find_free_range(net, {"10.255.255.254"}, size=100)
+        self.assertIsNotNone(result)
+        start, end = result
+        self.assertEqual(int(end) - int(start) + 1, 100)
+        self.assertNotIn(int(ipaddress.ip_address("10.255.255.254")),
+                         range(int(start), int(end) + 1))
 
 
 class DnsmasqPlanTest(unittest.TestCase):
@@ -109,6 +121,26 @@ class FrrPlanTest(unittest.TestCase):
 
 
 class NginxPlanTest(unittest.TestCase):
+    def test_include_dir_prefers_http_scope(self):
+        conf = (
+            "include /etc/nginx/conf-enabled.d/*.conf;\n"
+            "http {\n"
+            "  include /etc/nginx/sites-enabled.d/*.conf;\n"
+            "}\n"
+        )
+        self.assertEqual(
+            nginx_include_dir(conf_text=conf, family="alt"),
+            "/etc/nginx/sites-enabled.d",
+        )
+
+    def test_include_dir_without_nginx_conf_on_alt(self):
+        # пакет nginx ещё не установлен: nginx.conf нет, но на ALT server{}
+        # допустим только в sites-enabled.d (внутри http{})
+        self.assertEqual(
+            nginx_include_dir(conf_text="", family="alt"),
+            "/etc/nginx/sites-enabled.d",
+        )
+
     def test_port_choice(self):
         self.assertEqual(pick_web_port("", True)[0], 80)
         self.assertEqual(pick_web_port("nginx", False)[0], 80)
@@ -196,15 +228,154 @@ class NewModulesTest(unittest.TestCase):
         from modules.nat.module import NatModule
 
         snapshot = make_snapshot(
-            interfaces={"eth0": lan_iface("eth0")},
+            interfaces={
+                "eth0": lan_iface("eth0", "192.0.2.10"),
+                "eth1": lan_iface("eth1", "10.20.0.1"),
+                "tun0": lan_iface("tun0", "198.18.0.1", kind="tun"),
+                "down0": lan_iface("down0", "172.20.0.1", state="DOWN"),
+            },
             routes=[default_route()],
             services={"firewalld.service": NetService("firewalld.service", True, "running", "firewalld")},
         )
-        plan = NatModule().analyze(make_view(snapshot))
+        def fake_run(argv, timeout=None, **kw):  # noqa: ARG001
+            if argv[:3] == ["sysctl", "-n", "net.ipv4.ip_forward"]:
+                return subprocess.CompletedProcess(argv, 0, "0\n", "")
+            if len(argv) > 1 and argv[1].startswith("--get-zone-of-interface="):
+                return subprocess.CompletedProcess(argv, 0, "external\n", "")
+            if argv[:2] == ["firewall-cmd", "--get-default-zone"]:
+                return subprocess.CompletedProcess(argv, 0, "public\n", "")
+            if "--query-masquerade" in argv:
+                permanent = "--permanent" in argv
+                return subprocess.CompletedProcess(argv, 1 if permanent else 0,
+                                                   "no\n" if permanent else "yes\n", "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with patch("modules.nat.module.run", side_effect=fake_run):
+            plan = NatModule().analyze(make_view(snapshot))
         flat = [" ".join(c.argv) for c in plan.commands]
-        self.assertTrue(any("--add-masquerade" in c for c in flat))
+        self.assertEqual(plan.settings["networks"], ["10.20.0.0/24"])
+        self.assertEqual(plan.settings["zone"], "external")
+        self.assertTrue(any("--permanent" in c and "--add-masquerade" in c for c in flat))
+        self.assertTrue(all("external" in c for c in flat if "firewall-cmd" in c))
+        self.assertFalse(any("--reload" in c for c in flat))
+        sysctl = next(c for c in plan.commands if c.description == "применить sysctl")
+        self.assertEqual(sysctl.rollback_argv, ["sysctl", "-w", "net.ipv4.ip_forward=0"])
         files = NatModule().render(plan)
         self.assertTrue(any(f.path.endswith("99-ulim-forward.conf") for f in files))
+
+    def test_nat_nft_rules_are_loaded_after_boot_by_systemd(self):
+        from modules.nat.module import NatModule, SERVICE, UNIT
+
+        view = make_view(make_snapshot(
+            interfaces={
+                "eth0": lan_iface("eth0", "192.0.2.10"),
+                "eth1": lan_iface("eth1", "10.20.0.1"),
+            }, routes=[default_route()]
+        ))
+        module = NatModule()
+        with patch("modules.nat.module.run", return_value=subprocess.CompletedProcess([], 0, "0\n", "")):
+            plan = module.analyze(view)
+        files = module.render(plan)
+        unit = next(change for change in files if change.path == UNIT)
+        self.assertIn("ExecStart=", unit.content)
+        self.assertIn("/etc/nftables.d/ulim-nat.nft", unit.content)
+        self.assertIn("ExecStop=-", unit.content)
+        self.assertEqual(module.service, SERVICE)
+        self.assertTrue(any("systemctl" == command.argv[0] and "daemon-reload" in command.argv
+                            for command in plan.commands))
+        self.assertFalse(any(command.argv[:2] == ["nft", "-f"] for command in plan.commands))
+
+    def test_nat_blocks_nftables_persistence_without_systemd(self):
+        from modules.nat.module import NatModule
+
+        snapshot = make_snapshot(interfaces={
+            "eth0": lan_iface("eth0", "192.0.2.10"),
+            "eth1": lan_iface("eth1", "10.20.0.1"),
+        }, routes=[default_route()])
+        snapshot = replace(
+            snapshot,
+            system=replace(snapshot.system, initialized_systemd=False),
+        )
+        with patch("modules.nat.module.run", return_value=subprocess.CompletedProcess([], 0, "0\n", "")):
+            plan = NatModule().analyze(make_view(snapshot))
+        self.assertTrue(plan.has_blockers())
+
+    def test_nat_blocks_when_no_separate_internal_network_exists(self):
+        from modules.nat.module import NatModule
+
+        snapshot = make_snapshot(
+            interfaces={"eth0": lan_iface("eth0", "192.0.2.10")},
+            routes=[default_route()],
+        )
+        with patch("modules.nat.module.run", return_value=subprocess.CompletedProcess([], 0, "0\n", "")):
+            module = NatModule()
+            plan = module.analyze(make_view(snapshot))
+        self.assertEqual(plan.settings["networks"], [])
+        self.assertTrue(plan.has_blockers())
+        self.assertEqual(plan.commands, [])
+        self.assertEqual(module.render(plan), [])
+
+    def test_firewalld_separates_runtime_and_permanent_state(self):
+        from modules.firewalld.module import FirewalldModule
+
+        view = make_view(make_snapshot(
+            interfaces={"eth0": lan_iface("eth0")},
+            listeners=[Listener("tcp", "0.0.0.0", 2222, "sshd")],
+        ))
+        view.planned_ports = {("tcp", 443): "nginx"}
+
+        def fake_run(argv, timeout=None, **kw):  # noqa: ARG001
+            if argv[:2] == ["firewall-cmd", "--get-default-zone"]:
+                return subprocess.CompletedProcess(argv, 0, "public\n", "")
+            if "--query-port" in argv:
+                spec = argv[-1]
+                permanent = "--permanent" in argv
+                exists = not permanent and spec == "2222/tcp"
+                return subprocess.CompletedProcess(argv, 0 if exists else 1, "yes\n" if exists else "no\n", "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with patch("modules.firewalld.module.run", side_effect=fake_run):
+            plan = FirewalldModule().analyze(view)
+        argv = [action.argv for action in plan.commands]
+        self.assertTrue(any("--add-port" in args and "443/tcp" in args and "--permanent" not in args
+                            for args in argv))
+        self.assertTrue(any("--add-port" in args and "2222/tcp" in args and "--permanent" in args
+                            for args in argv))
+        self.assertFalse(any("--reload" in args for args in argv))
+        self.assertEqual(plan.service_actions, ["enable"])
+
+    def test_invalid_raid_request_is_a_blocker(self):
+        from modules.base import ModulePlan
+        from modules.raid.module import RaidModule
+
+        plan = ModulePlan("raid", "RAID", settings={
+            "disks": "/dev/sdb,/dev/sdc", "level": "99",
+        })
+        with patch("modules.raid.module.free_disks", return_value=["/dev/sdb", "/dev/sdc"]), \
+                patch("modules.raid.module.run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+            commands = RaidModule()._commands(plan)
+        self.assertEqual(commands, [])
+        self.assertTrue(plan.has_blockers())
+
+    def test_invalid_lvm_request_is_a_blocker(self):
+        from modules.base import ModulePlan
+        from modules.lvm.module import LvmModule
+
+        plan = ModulePlan("lvm", "LVM", settings={
+            "pv": "/dev/sdb", "vg": "--force", "lv": "data", "size": "1G",
+        })
+        with patch("modules.lvm.module.safe_disks", return_value=["/dev/sdb"]):
+            commands = LvmModule()._commands(plan)
+        self.assertEqual(commands, [])
+        self.assertTrue(plan.has_blockers())
+
+    def test_keepalived_vip_large_subnet(self):
+        from modules.keepalived.module import choose_vip
+
+        network = ipaddress.ip_network("10.0.0.0/8")
+        vip = choose_vip(network, {"10.255.255.254"})
+        self.assertIsNotNone(vip)
+        self.assertNotEqual(vip, ipaddress.ip_address("10.255.255.254"))
 
     def test_sshd_uses_real_port(self):
         from modules.sshd.module import SshdModule
@@ -306,9 +477,12 @@ class ExtendedModulesTest(unittest.TestCase):
         plan.settings["disks"] = "/dev/sdb,/dev/sdc"
         plan.settings["level"] = "1"
         # не зависим от дисков реальной машины (на Linux lsblk фильтрует
-        # несуществующие /dev/sdb,/dev/sdc): свободные задаём явно
+        # несуществующие /dev/sdb,/dev/sdc): имитируем свежий безопасный скан
         plan.settings["free_disks"] = ["/dev/sdb", "/dev/sdc"]
-        module.reconfigure(plan)
+        from unittest.mock import patch
+
+        with patch("modules.raid.module.free_disks", return_value=["/dev/sdb", "/dev/sdc"]):
+            module.reconfigure(plan)
         self.assertIn("mdadm", plan.commands[0].argv[0])
         self.assertIn("--create", plan.commands[0].argv)
 
@@ -395,25 +569,28 @@ class AltPackagesTest(unittest.TestCase):
     class PackageModule(FakeModule):
         packages = {"apt": ["deb-name"], "alt": ["alt-name"], "default": ["d"]}
 
-    def _system(self, pm="apt"):
+    def _system(self, pm="apt", distro_id="alt", distro_family="alt"):
         from types import SimpleNamespace
 
-        return SimpleNamespace(package_manager=pm)
+        return SimpleNamespace(
+            package_manager=pm,
+            distro_id=distro_id,
+            distro_family=distro_family,
+        )
 
     def test_alt_uses_alt_names_with_apt(self):
         from unittest import mock
 
         module = self.PackageModule("p")
-        with mock.patch("core.system.detect_system", return_value=self._system()), \
-                mock.patch("core.system.is_debian_family", return_value=False):
+        with mock.patch("core.system.detect_system", return_value=self._system()):
             self.assertEqual(module.packages_for(), ["alt-name"])
 
     def test_debian_uses_apt_names(self):
         from unittest import mock
 
         module = self.PackageModule("p")
-        with mock.patch("core.system.detect_system", return_value=self._system()), \
-                mock.patch("core.system.is_debian_family", return_value=True):
+        with mock.patch("core.system.detect_system", return_value=self._system(
+                distro_id="debian", distro_family="debian")):
             self.assertEqual(module.packages_for(), ["deb-name"])
 
     def test_alt_without_alt_key_keeps_apt_names(self):
@@ -423,8 +600,7 @@ class AltPackagesTest(unittest.TestCase):
             packages = {"apt": ["deb-name"], "default": ["d"]}
 
         module = NoAlt("p")
-        with mock.patch("core.system.detect_system", return_value=self._system()), \
-                mock.patch("core.system.is_debian_family", return_value=False):
+        with mock.patch("core.system.detect_system", return_value=self._system()):
             self.assertEqual(module.packages_for(), ["deb-name"])
 
 

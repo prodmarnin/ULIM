@@ -1,4 +1,4 @@
-"""TUI ULIM на curses: главное меню и экраны.
+"""TUI ULIM на curses: рабочая панель и экраны управления.
 
 Запуск:
     ulim          (или ulim tui)
@@ -7,8 +7,8 @@
 выполняются только после подтверждения и с бэкапом (DeploymentEngine).
 Оформление: цветовая тема в ui/widgets.py (256 цветов, если терминал умеет).
 
-Каркас экранов: рамка с заголовком слева и контекстом справа, подвал с
-подсвеченными клавишами и позицией прокрутки, выделение — полной строкой.
+Главный экран показывает навигацию и живую сводку инфраструктуры в двух
+колонках; остальные экраны используют общий заголовок и подсказки клавиш.
 """
 from __future__ import annotations
 
@@ -22,17 +22,21 @@ from core.configuration_engine import ConfigurationEngine
 from core.context import load_context
 from core.deployment_engine import DeploymentEngine
 from core.logger import tail_log
+from core.proxmox import ProxmoxResult, discover_proxmox
 from core.state import StateStore
 from core.system import is_root, run
 from core.validation_engine import ValidationEngine
+from core.host_discovery import NetworkScan
+from core.virtualization_discovery import VirtualizationResult, discover_local_virtual_machines
 from ui.configuration_view import draw_configure, draw_deployment_result
 from ui.dashboard import draw_dashboard
 from ui.fleet_view import draw_fleet_menu
 from ui.module_menu import draw_module_menu
+from ui.proxmox_view import draw_proxmox_view
+from ui.discovery_view import draw_discovery_view
 from ui.topology_view import draw_topology
 from ui.widgets import (
     attr,
-    banner,
     draw_footer,
     draw_frame,
     init_theme,
@@ -56,6 +60,8 @@ MENU_ITEMS = [
     ("✓", "Проверка инфраструктуры", "health всех установленных компонентов"),
     ("≣", "Логи и диагностика", "последний журнал ULIM"),
     ("☰", "Настройки системы", "dry-run, каталоги бэкапов и состояния"),
+    ("▤", "Виртуальные машины Proxmox", "гости из локального PVE или настроенного API"),
+    ("⌕", "Обнаружение сети и ВМ", "активный поиск узлов и локальных виртуальных машин"),
 ]
 
 # заголовки групп перед пунктом с указанным индексом
@@ -69,6 +75,9 @@ class App:
         self.project_root = Path(__file__).resolve().parent.parent
         self.inventory = Path(os.environ.get("ULIM_INVENTORY", self.project_root / "conf" / "inventory.conf"))
         self.log_file = self._find_log()
+        self.proxmox_result: ProxmoxResult = discover_proxmox(timeout=2)
+        self.virtualization_result: VirtualizationResult = discover_local_virtual_machines()
+        self.network_scan: NetworkScan | None = None
         self.refresh()
 
     # -- контекст -----------------------------------------------------
@@ -82,43 +91,104 @@ class App:
         return files[-1] if files else None
 
     # -- главное меню -------------------------------------------------
-    def _summary_rows(self) -> list[tuple[str, str, str]]:
-        """(подпись, значение, стиль) для панели сводки справа."""
+    def _panel_row(self, y: int, left: int, width: int, text: str,
+                   style: str = "") -> None:
+        """Вывести строку внутри правой информационной карточки."""
+        if width < 4:
+            return
+        border = attr("border")
+        safe_addstr(self.win, y, left, "│", border)
+        safe_addstr(self.win, y, left + 2, text[:max(0, width - 4)], attr(style))
+        safe_addstr(self.win, y, left + width - 1, "│", border)
+
+    def _draw_vm_card(self, top: int, left: int, width: int) -> int:
+        """Показать число реально обнаруженных ВМ и вернуть следующую строку."""
+        if width < 22:
+            return top
+        border = attr("border")
+        safe_addstr(self.win, top, left, "┌" + "─" * (width - 2) + "┐", border)
+        self._panel_row(top + 1, left, width, "ВИРТУАЛЬНЫЕ МАШИНЫ", "accent")
+
+        if self.network_scan is None:
+            hosts = len({item.address for item in self.snapshot.neighbours
+                         if item.state.lower() not in {"failed", "incomplete"}})
+            host_text = f"Узлы сети: {hosts} в ARP/NDP-кэше"
+            host_style = "dim"
+        else:
+            hosts = len(self.network_scan.hosts)
+            host_text = f"Узлы сети: {hosts} обнаружено"
+            host_style = "title"
+        self._panel_row(top + 2, left, width, host_text, host_style)
+
+        result = self.proxmox_result
+        local = self.virtualization_result
+        vm_count = len(result.vms) + len(local.vms)
+        vm_known = result.available or bool(local.sources)
+        vm_text = f"Виртуальные машины: {vm_count}" if vm_known else "Виртуальные машины: неизвестно"
+        self._panel_row(top + 3, left, width, vm_text,
+                        "ok" if vm_known else "warn")
+        providers = list(local.sources)
+        if result.available:
+            providers.append(result.source)
+        if not providers:
+            providers = ["гипервизор не найден"]
+        self._panel_row(top + 4, left, width, "Источники: " + ", ".join(providers), "dim")
+        safe_addstr(self.win, top + 5, left,
+                    "└" + "─" * (width - 2) + "┘", border)
+        return top + 6
+
+    def _draw_infrastructure_panel(self, top: int, left: int, width: int) -> None:
+        """Правая колонка: Proxmox, сведения о хосте и состояние системы."""
+        if width < 22:
+            return
+        height, _ = self.win.getmaxyx()
+        next_y = self._draw_vm_card(top, left, width)
+        if self.proxmox_result.error and next_y < height - 3:
+            safe_addstr(self.win, next_y, left + 1,
+                        self.proxmox_result.error[:max(0, width - 3)], attr("warn"))
+        y = max(top + 7, next_y + 1)
+
+        def section(title: str) -> None:
+            nonlocal y
+            if y < height - 3:
+                safe_addstr(self.win, y, left, f"▌ {title}",
+                            attr("accent", curses.A_BOLD))
+            y += 1
+
+        def row(label: str, value: str, style: str = "") -> None:
+            nonlocal y
+            if y < height - 3:
+                available = max(0, width - 14)
+                safe_addstr(self.win, y, left + 1, f"{label:<11}", attr("dim"))
+                safe_addstr(self.win, y, left + 13, value[:available], attr(style))
+            y += 1
+
         system = self.snapshot.system
-        rows: list[tuple[str, str, str]] = [
-            ("ОС", system.label, "title"),
-            ("Хост", system.hostname, ""),
-            ("Ядро", system.kernel, ""),
-            ("Пакеты", system.package_manager or "неизвестно", ""),
-        ]
         addresses = []
         for iface in self.snapshot.interfaces.values():
             if not iface.up:
                 continue
             for address in iface.ipv4():
                 if address.scope == "global":
-                    addresses.append(f"{address.cidr} ({iface.name})")
-        rows.append(("Сеть", addresses[0] if addresses else "нет адреса",
-                     "ok" if addresses else "dim"))
+                    addresses.append(address.cidr)
         gateways = self.snapshot.gateways()
-        rows.append(("Шлюз", gateways[0] if gateways else "нет", "" if gateways else "dim"))
-        rows.append(("", "", ""))
-        rows.append(("Модулей", str(len(self.modules.all())), "accent"))
-        rows.append(("Объектов", str(len(self.topology.nodes)), "accent"))
-        conflicts = len(self.topology.conflicts)
-        rows.append(("Конфликтов", str(conflicts), "err" if conflicts else "ok"))
-        return rows
+        section("ТЕКУЩИЙ УЗЕЛ")
+        row("Хост", system.hostname, "title")
+        os_details = f"{system.label} · {system.arch}"
+        if system.distro_family != "unknown":
+            os_details += f" · {system.distro_family}"
+        row("ОС", os_details)
+        row("Ядро", system.kernel)
+        row("Адрес", addresses[0] if addresses else "не обнаружен",
+            "ok" if addresses else "dim")
+        row("Шлюз", gateways[0] if gateways else "не обнаружен",
+            "" if gateways else "dim")
 
-    def _draw_summary(self, top: int, left: int) -> None:
-        rows = self._summary_rows()
-        y = top
-        for label, value, style in rows:
-            if not label:
-                y += 1
-                continue
-            safe_addstr(self.win, y, left, f"{label + ':':12}", attr("dim"))
-            safe_addstr(self.win, y, left + 12, value, attr(style))
-            y += 1
+        section("СОСТОЯНИЕ")
+        row("Модули", str(len(self.modules.all())), "accent")
+        row("Объекты", str(len(self.topology.nodes)), "accent")
+        conflicts = len(self.topology.conflicts)
+        row("Конфликты", str(conflicts), "err" if conflicts else "ok")
 
     def _menu_rows(self) -> list[tuple[str, str, int]]:
         """Строки меню: («group»|«item», текст, индекс пункта или -1)."""
@@ -126,7 +196,7 @@ class App:
         for i, (icon, title, _desc) in enumerate(MENU_ITEMS):
             if i in MENU_GROUPS:
                 rows.append(("group", MENU_GROUPS[i], -1))
-            number = i + 1 if i < 9 else 0
+            number = str(i + 1) if i < 9 else ("0" if i == 9 else " ")
             rows.append(("item", f"{number}  {icon}  {title}", i))
         return rows
 
@@ -138,14 +208,15 @@ class App:
             right = (f"{self.snapshot.system.hostname} · "
                      f"dry-run: {'да' if self.dry_run else 'НЕТ'}")
             height, width = draw_frame(self.win, f"ULIM {__version__}", right)
-            top = 2
-            if height >= 16:
-                used = banner(self.win, 2, 4, width)
-                if used:
-                    top = 2 + used + 1
-            if width >= 78:
-                self._draw_summary(2, 4 + 33)
-            body = max(1, height - top - 3)
+            show_panel = width >= 78
+            panel_left = (43 if width >= 94 else 40) if show_panel else width
+            panel_width = width - panel_left - 3 if show_panel else 0
+            nav_width = panel_left - 4 if show_panel else width - 6
+            safe_addstr(self.win, 2, 3, "НАВИГАЦИЯ", attr("accent", curses.A_BOLD))
+            if show_panel:
+                self._draw_infrastructure_panel(2, panel_left, panel_width)
+            top = 3
+            body = max(1, height - top - 5)
             offset = window_offset(row_of[index], body, len(rows))
             for row in range(body):
                 position = offset + row
@@ -156,11 +227,13 @@ class App:
                 if kind == "group":
                     safe_addstr(self.win, y, 3, f"▌ {text}", attr("accent", curses.A_BOLD))
                 elif item == index:
-                    safe_addstr(self.win, y, 3, f" ▸ {text} ",
+                    safe_addstr(self.win, y, 3,
+                                f" ▸ {text[:max(0, nav_width - 5)]} ",
                                 attr("sel", curses.A_BOLD))
                 else:
-                    safe_addstr(self.win, y, 5, text)
-            safe_addstr(self.win, height - 3, 3, MENU_ITEMS[index][2][:width - 6],
+                    safe_addstr(self.win, y, 5, text[:max(0, nav_width - 2)])
+            safe_addstr(self.win, height - 3, 3,
+                        MENU_ITEMS[index][2][:max(0, nav_width - 2)],
                         attr("dim"))
             hint = ("↑/↓ выбор  Enter открыть  1–9 переход  q выход" if width >= 60
                     else "↑/↓ Enter  q выход")
@@ -216,6 +289,20 @@ class App:
             self.logs_flow()
         elif choice == 9:
             self.settings_flow()
+        elif choice == 10:
+            result = draw_proxmox_view(
+                self.win, self.modules.all(), self.dry_run,
+                self.inventory, self.project_root,
+            )
+            if result is not None:
+                self.proxmox_result = result
+        elif choice == 11:
+            scan, virtual_machines, proxmox = draw_discovery_view(
+                self.win, self.snapshot, self.inventory,
+            )
+            self.network_scan = scan
+            self.virtualization_result = virtual_machines
+            self.proxmox_result = proxmox
 
     # -- компоненты ---------------------------------------------------
     def modules_flow(self, title: str) -> None:

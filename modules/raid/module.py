@@ -16,6 +16,7 @@ from pathlib import Path
 
 from core.system import run
 from modules.base import BaseModule, CheckResult, CommandAction, ModulePlan
+from core.topology import Conflict
 
 MD_DEV = "/dev/md/ulim"
 
@@ -24,28 +25,49 @@ def free_disks() -> list[str]:
     """Диски без разделов и точек монтирования (кандидаты для RAID/LVM)."""
     import json
 
-    out = run(["lsblk", "-J", "-o", "NAME,TYPE,SIZE,MOUNTPOINT"], timeout=10)
+    out = run(["lsblk", "-J", "-o", "NAME,TYPE,SIZE,FSTYPE,PTTYPE,MOUNTPOINTS"], timeout=10)
+    if out.returncode != 0:
+        return []
     try:
         data = json.loads(out.stdout or "{}")
     except json.JSONDecodeError:
         return []
+    if not isinstance(data, dict) or not isinstance(data.get("blockdevices"), list):
+        return []
     occupied: set[str] = set()
+
+    def mounted(device: dict) -> bool:
+        mountpoint = device.get("mountpoint")
+        if isinstance(mountpoint, str) and mountpoint.strip():
+            return True
+        mountpoints = device.get("mountpoints")
+        if isinstance(mountpoints, str):
+            return bool(mountpoints.strip())
+        if isinstance(mountpoints, list):
+            return any(isinstance(item, str) and item.strip() for item in mountpoints)
+        return False
 
     def walk(device: dict, root: str) -> None:
         # Занятым считается не только смонтированный диск: раздел, LVM-PV,
         # crypt или член другого массива означает, что данные там уже есть.
         # Раньше проверялся только mountpoint, и диск с разделами без
         # смонтированных ФС показывался как «свободный».
-        if device.get("mountpoint") or device.get("type") in ("part", "lvm", "crypt", "raid"):
+        if (mounted(device) or device.get("fstype")
+                or device.get("pttype") or device.get("type") in ("part", "lvm", "crypt", "raid")):
             occupied.add(root)
         for child in device.get("children") or []:
             walk(child, root)
 
     result = []
     for disk in data.get("blockdevices", []):
-        if disk.get("type") != "disk" or disk.get("mountpoint"):
+        if not isinstance(disk, dict):
+            continue
+        if (disk.get("type") != "disk" or mounted(disk)
+                or disk.get("fstype") or disk.get("pttype")):
             continue
         root = disk.get("name", "")
+        if not isinstance(root, str) or not root:
+            continue
         before = set(occupied)
         for child in disk.get("children") or []:
             walk(child, root)
@@ -62,14 +84,12 @@ def safe_disks(plan: ModulePlan, disks: list[str]) -> list[str]:
     Белый список — free_disks(), который не показывает диски с разделами и ФС.
     """
     if run(["lsblk", "--version"], timeout=5).returncode != 0:
-        # без lsblk занятость дисков не определить: не блокируем работу модуля,
-        # но предупреждаем — решение остаётся за человеком, подтверждение
-        # движка всё равно покажет точную команду.
+        # Без lsblk нельзя безопасно отличить пустой диск от диска с данными.
         plan.warnings.append(
-            "lsblk недоступен: занятость дисков не проверена — сверьте пути вручную"
+            "lsblk недоступен: занятость дисков не проверена"
         )
-        return list(disks)
-    allowed = set(plan.settings.get("free_disks") or free_disks())
+        return []
+    allowed = set(free_disks())
     safe = [disk for disk in disks if disk in allowed]
     rejected = [disk for disk in disks if disk not in allowed]
     if rejected:
@@ -108,10 +128,17 @@ class RaidModule(BaseModule):
         if not disks:
             return []
         disks = safe_disks(plan, disks)
+        if len(set(disks)) != len(disks):
+            plan.warnings.append("диски для RAID указаны повторно: повторяющиеся пути удалены")
+            disks = list(dict.fromkeys(disks))
         if len(disks) < 2:
             plan.warnings.append(
                 f"Свободных дисков из параметра меньше двух ({len(disks)}): RAID не создать"
             )
+            plan.conflicts.append(Conflict(
+                "unsafe-storage", "critical",
+                "Для запрошенного RAID нужно минимум два проверенных свободных диска",
+            ))
             return []
         level = plan.settings.get("level", "1")
         # _coerce в CLI превращает строку "1" в True — нормализуем обратно
@@ -122,6 +149,10 @@ class RaidModule(BaseModule):
             plan.warnings.append(
                 f"Недопустимый уровень RAID: {level!r} (ожидается 0, 1, 4, 5, 6 или 10)"
             )
+            plan.conflicts.append(Conflict(
+                "invalid-raid-level", "critical",
+                f"Недопустимый уровень RAID: {level!r}",
+            ))
             return []
         return [CommandAction(
             f"создать RAID{level} из {', '.join(disks)}",

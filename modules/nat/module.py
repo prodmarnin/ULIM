@@ -10,18 +10,29 @@
 """
 from __future__ import annotations
 
+import ipaddress
+import shutil
+
+from core.system import run
+from core.topology import Conflict
 from modules.base import BaseModule, CommandAction, FileChange, ModulePlan
 
 SYSCTL = "/etc/sysctl.d/99-ulim-forward.conf"
 NFT = "/etc/nftables.d/ulim-nat.nft"
+UNIT = "/etc/systemd/system/ulim-nat.service"
+SERVICE = "ulim-nat"
 HEADER = "# Управляется ULIM (linux-infra-manager). Не редактировать вручную.\n"
+
+
+def _valid_zone_name(value: str) -> bool:
+    return bool(value) and all(char.isalnum() or char in "_.:-" for char in value)
 
 
 class NatModule(BaseModule):
     id = "nat"
     title = "NAT / forwarding"
     description = "Шлюз: ip_forward + masquerade для локальных сетей"
-    packages: dict[str, list[str]] = {}
+    packages = {"dnf": ["nftables"], "apt": ["nftables"], "default": ["nftables"]}
     provides = ["nat", "gateway"]
     topology_keys = ["subnets", "gateways", "services"]
 
@@ -29,40 +40,112 @@ class NatModule(BaseModule):
         plan = ModulePlan(self.id, self.title)
         primary = view.primary_interface()
         if primary is None:
-            plan.warnings.append("Нет маршрута по умолчанию: неясен внешний интерфейс для NAT")
-        networks = [str(net) for net in view.used_networks() if net.version == 4]
+            plan.conflicts.append(Conflict(
+                "nat-egress-unknown", "critical",
+                "Нельзя включить NAT: не удалось определить внешний интерфейс по маршруту по умолчанию",
+            ))
+        # Источниками NAT могут быть только активные внутренние L3-сети.
+        # Не берём занятые VPN/туннельные подсети из общего графа топологии и
+        # никогда не маскарадуем сам внешний интерфейс.
+        excluded_kinds = {"loopback", "tun", "wireguard", "veth", "vxlan"}
+        networks = sorted({
+            str(ipaddress.ip_interface(f"{addr.address}/{addr.prefix}").network)
+            for iface in view.lan_candidates()
+            if primary is not None and iface.name != primary.name and iface.kind not in excluded_kinds
+            for addr in iface.ips
+            if addr.family == 4 and addr.scope == "global"
+        })
+        if primary is not None and not networks:
+            plan.conflicts.append(Conflict(
+                "nat-lan-unknown", "critical",
+                "Нельзя включить NAT: не найдена активная внутренняя IPv4-сеть отдельно от внешнего интерфейса",
+            ))
         plan.settings["networks"] = networks
         plan.settings["egress"] = primary.name if primary else ""
         plan.settings["firewalld"] = view.service_active("firewalld")
+        systemd = bool(view.snapshot.system.initialized_systemd)
+        plan.settings["systemd_nat"] = systemd and not plan.settings["firewalld"]
+        forwarding = run(["sysctl", "-n", "net.ipv4.ip_forward"], timeout=5)
+        previous_forwarding = forwarding.stdout.strip() if forwarding.returncode == 0 else ""
+        plan.settings["previous_ip_forward"] = (
+            previous_forwarding if previous_forwarding in ("0", "1") else None
+        )
+        if plan.settings["previous_ip_forward"] is None:
+            plan.warnings.append("Не удалось определить исходное значение ip_forward; откат runtime может быть неполным")
         plan.notes.append("Внешний интерфейс: " + (primary.name if primary else "не определён"))
         plan.notes.append("Локальные сети для NAT: " + (", ".join(networks) or "нет"))
         if plan.settings["firewalld"]:
-            plan.notes.append("firewalld активен: masquerade добавляется через firewall-cmd (--permanent)")
+            self.service = ""
+            zone = ""
+            if primary:
+                zone_out = run(
+                    ["firewall-cmd", f"--get-zone-of-interface={primary.name}"], timeout=10
+                )
+                if zone_out.returncode == 0:
+                    zone = zone_out.stdout.strip()
+            if not _valid_zone_name(zone):
+                zone_out = run(["firewall-cmd", "--get-default-zone"], timeout=10)
+                if zone_out.returncode == 0:
+                    zone = zone_out.stdout.strip()
+            if not _valid_zone_name(zone):
+                zone = "public"
+            plan.settings["zone"] = zone or "public"
+            runtime = run(["firewall-cmd", "--zone", plan.settings["zone"], "--query-masquerade"], timeout=10)
+            permanent = run(["firewall-cmd", "--permanent", "--zone", plan.settings["zone"], "--query-masquerade"], timeout=10)
+            plan.settings["masquerade_runtime"] = runtime.returncode == 0
+            plan.settings["masquerade_permanent"] = permanent.returncode == 0
+            plan.notes.append(
+                f"firewalld активен: masquerade в зоне {plan.settings['zone']} "
+                "будет включён без перезагрузки остальных правил"
+            )
         else:
+            if systemd:
+                self.service = SERVICE
+                plan.service_actions = ["enable", "restart"]
+            else:
+                self.service = ""
+                plan.conflicts.append(Conflict(
+                    "nat-persistence-unavailable", "critical",
+                    "Для постоянной загрузки NAT через nftables требуется systemd",
+                ))
             plan.notes.append(f"firewalld не активен: правила nftables в {NFT}")
         plan.warnings.append("Это меняет сетевую роль машины (включает forwarding) — подтвердите осознанно")
         plan.commands = self._commands(plan)
         return plan
 
     def _commands(self, plan: ModulePlan) -> list[CommandAction]:
+        if plan.has_blockers():
+            return []
         commands = []
         if plan.settings.get("firewalld"):
-            commands += [
-                CommandAction("включить masquerade", ["firewall-cmd", "--add-masquerade", "--permanent"],
-                              rollback_argv=["firewall-cmd", "--remove-masquerade", "--permanent"]),
-                CommandAction("перечитать правила firewalld", ["firewall-cmd", "--reload"]),
-            ]
+            zone = str(plan.settings.get("zone", "public"))
+            if not plan.settings.get("masquerade_runtime", False):
+                commands.append(CommandAction(
+                    "включить runtime masquerade",
+                    ["firewall-cmd", "--zone", zone, "--add-masquerade"],
+                    rollback_argv=["firewall-cmd", "--zone", zone, "--remove-masquerade"],
+                ))
+            if not plan.settings.get("masquerade_permanent", False):
+                commands.append(CommandAction(
+                    "сохранить masquerade постоянно",
+                    ["firewall-cmd", "--permanent", "--zone", zone, "--add-masquerade"],
+                    rollback_argv=["firewall-cmd", "--permanent", "--zone", zone, "--remove-masquerade"],
+                ))
         else:
             commands += [
-                CommandAction("загрузить правила NAT", ["nft", "-f", NFT],
-                              rollback_argv=["nft", "delete", "table", "inet", "ulim_nat"]),
+                CommandAction("перечитать systemd-юниты", ["systemctl", "daemon-reload"],
+                              rollback_argv=["systemctl", "daemon-reload"]),
             ]
-        commands.append(CommandAction("применить sysctl", ["sysctl", "-p", SYSCTL]))
+        previous = plan.settings.get("previous_ip_forward")
+        rollback = ["sysctl", "-w", f"net.ipv4.ip_forward={previous}"] if previous in ("0", "1") else []
+        commands.append(CommandAction(
+            "применить sysctl", ["sysctl", "-p", SYSCTL], rollback_argv=rollback
+        ))
         return commands
 
     def render(self, plan: ModulePlan) -> list[FileChange]:
         s = plan.settings
-        if "networks" not in s:
+        if "networks" not in s or plan.has_blockers():
             return []
         files = [FileChange(
             path=SYSCTL,
@@ -77,6 +160,23 @@ class NatModule(BaseModule):
             lines += ["  }", "}"]
             files.append(FileChange(path=NFT, content="\n".join(lines) + "\n",
                                     reason="правила masquerade"))
+            if s.get("systemd_nat"):
+                nft = shutil.which("nft") or "/usr/sbin/nft"
+                unit = (
+                    "[Unit]\n"
+                    "Description=ULIM NAT forwarding rules\n"
+                    "Before=network-pre.target\n"
+                    "Wants=network-pre.target\n\n"
+                    "[Service]\n"
+                    "Type=oneshot\n"
+                    "RemainAfterExit=yes\n"
+                    f"ExecStart={nft} -f {NFT}\n"
+                    f"ExecStop=-{nft} delete table inet ulim_nat\n\n"
+                    "[Install]\n"
+                    "WantedBy=multi-user.target\n"
+                )
+                files.append(FileChange(path=UNIT, content=unit, mode=0o644,
+                                        reason="автозагрузка NAT через systemd"))
         return files
 
     def validate_static(self, files: list[FileChange]):
@@ -109,8 +209,14 @@ class NatModule(BaseModule):
         out = run(["sysctl", "-n", "net.ipv4.ip_forward"], timeout=5)
         results.append(CheckResult("ip_forward", out.stdout.strip() == "1", out.stdout.strip()))
         if plan and plan.settings.get("firewalld"):
-            out = run(["firewall-cmd", "--query-masquerade"], timeout=10)
-            results.append(CheckResult("firewalld masquerade", out.returncode == 0, out.stdout.strip()))
+            zone = str(plan.settings.get("zone", "public"))
+            runtime = run(["firewall-cmd", "--zone", zone, "--query-masquerade"], timeout=10)
+            permanent = run(["firewall-cmd", "--permanent", "--zone", zone, "--query-masquerade"], timeout=10)
+            results.append(CheckResult(
+                "firewalld masquerade", runtime.returncode == 0 and permanent.returncode == 0,
+                f"runtime={'да' if runtime.returncode == 0 else 'нет'}, "
+                f"permanent={'да' if permanent.returncode == 0 else 'нет'}",
+            ))
         elif self.tool("nft"):
             out = run(["nft", "list", "table", "inet", "ulim_nat"], timeout=10)
             results.append(CheckResult("таблица ulim_nat", out.returncode == 0,

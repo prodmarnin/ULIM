@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from core.network_discovery import Listener, NetService
+from core.network_discovery import Listener, NetService, Route
 from core.topology import ASSUMED, CONFIRMED, TopologyEngine
 from tests.helpers import default_route, lan_iface, make_snapshot
 
@@ -51,6 +51,47 @@ class TopologyTest(unittest.TestCase):
         )
         topology = self.engine().build(snapshot)
         self.assertIn("route-conflict", {c.kind for c in topology.conflicts})
+
+    def test_default_routes_in_independent_families_tables_and_metrics_do_not_conflict(self):
+        snapshot = make_snapshot(routes=[
+            Route(dst="default", gateway="192.0.2.1", dev="eth0", family=4,
+                  table="main", metric=100),
+            Route(dst="default", gateway="2001:db8::1", dev="eth1", family=6,
+                  table="main", metric=100),
+            Route(dst="default", gateway="198.51.100.1", dev="eth2", family=4,
+                  table="100", metric=100),
+            Route(dst="default", gateway="203.0.113.1", dev="eth3", family=4,
+                  table="main", metric=200),
+        ])
+
+        topology = self.engine().build(snapshot)
+
+        self.assertNotIn("route-conflict", {c.kind for c in topology.conflicts})
+        self.assertEqual(len(topology.by_kind("route")), 4)
+
+    def test_multicast_routes_on_separate_interfaces_are_not_duplicates(self):
+        snapshot = make_snapshot(routes=[
+            Route(dst="ff00::/8", dev="wlp2s0", family=6, table="local"),
+            Route(dst="ff00::/8", dev="tun0", family=6, table="local"),
+        ])
+
+        topology = self.engine().build(snapshot)
+
+        self.assertNotIn("route-conflict", {c.kind for c in topology.conflicts})
+        self.assertEqual(len(topology.by_kind("route")), 2)
+
+    def test_same_destination_on_distinct_next_hops_is_preserved(self):
+        snapshot = make_snapshot(routes=[
+            Route(dst="10.0.0.0/8", gateway="192.0.2.1", dev="eth0",
+                  family=4, table="main", metric=10),
+            Route(dst="10.0.0.0/8", gateway="192.0.2.2", dev="eth1",
+                  family=4, table="main", metric=10),
+        ])
+
+        topology = self.engine().build(snapshot)
+
+        self.assertEqual(len(topology.by_kind("route")), 2)
+        self.assertNotIn("route-conflict", {c.kind for c in topology.conflicts})
 
     def test_vpn_overlap_with_local_subnet(self):
         with tempfile.TemporaryDirectory() as tmp:

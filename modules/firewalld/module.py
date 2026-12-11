@@ -44,15 +44,28 @@ class FirewalldModule(BaseModule):
         )
         for item in plan.settings["ports"]:
             spec = f"{item['port']}/{item['proto']}"
-            if run(["firewall-cmd", "--zone", zone, "--query-port", spec], timeout=10).returncode == 0:
-                continue
-            plan.commands.append(CommandAction(
-                f"открыть {spec} ({item['owner']})",
-                ["firewall-cmd", "--zone", zone, "--add-port", spec, "--permanent"],
-                rollback_argv=["firewall-cmd", "--zone", zone, "--remove-port", spec, "--permanent"],
-            ))
-        plan.commands.append(CommandAction("применить правила", ["firewall-cmd", "--reload"]))
-        plan.service_actions = ["enable", "restart"]
+            runtime_exists = run(
+                ["firewall-cmd", "--zone", zone, "--query-port", spec], timeout=10
+            ).returncode == 0
+            permanent_exists = run(
+                ["firewall-cmd", "--permanent", "--zone", zone, "--query-port", spec], timeout=10
+            ).returncode == 0
+            if not runtime_exists:
+                plan.commands.append(CommandAction(
+                    f"открыть {spec} ({item['owner']}) в runtime",
+                    ["firewall-cmd", "--zone", zone, "--add-port", spec],
+                    rollback_argv=["firewall-cmd", "--zone", zone, "--remove-port", spec],
+                ))
+            if not permanent_exists:
+                plan.commands.append(CommandAction(
+                    f"сохранить {spec} ({item['owner']}) постоянно",
+                    ["firewall-cmd", "--permanent", "--zone", zone, "--add-port", spec],
+                    rollback_argv=["firewall-cmd", "--permanent", "--zone", zone, "--remove-port", spec],
+                ))
+        # firewall-cmd меняет runtime и permanent сразу. Reload здесь не нужен:
+        # он сбрасывает посторонние runtime-only правила и мешает откату.
+        plan.service_actions = ["enable"]
+        plan.start_service_before_commands = True
         return plan
 
     def render(self, plan: ModulePlan) -> list[FileChange]:
@@ -70,6 +83,15 @@ class FirewalldModule(BaseModule):
             zone = plan.settings.get("zone", "public")
             for item in plan.settings.get("ports", []):
                 spec = f"{item['port']}/{item['proto']}"
-                ok = run(["firewall-cmd", "--zone", zone, "--query-port", spec], timeout=10).returncode == 0
-                results.append(CheckResult(f"порт {spec}", ok, f"зона {zone}"))
+                runtime_ok = run(
+                    ["firewall-cmd", "--zone", zone, "--query-port", spec], timeout=10
+                ).returncode == 0
+                permanent_ok = run(
+                    ["firewall-cmd", "--permanent", "--zone", zone, "--query-port", spec], timeout=10
+                ).returncode == 0
+                results.append(CheckResult(
+                    f"порт {spec}", runtime_ok and permanent_ok,
+                    f"зона {zone}; runtime={'да' if runtime_ok else 'нет'}, "
+                    f"permanent={'да' if permanent_ok else 'нет'}",
+                ))
         return results

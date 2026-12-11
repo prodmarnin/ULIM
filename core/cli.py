@@ -3,6 +3,7 @@
 Режимы:
     ulim                      полноэкранный TUI (curses)
     ulim discover [--json]    обнаруженное окружение
+    ulim network-scan        активное обнаружение узлов сети
     ulim topology [--json]    модель топологии и конфликты
     ulim modules              модули и их состояние
     ulim plan ID [ID...]      план изменений без применения
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -24,6 +26,7 @@ from core.configuration_engine import ChangeSet, ConfigurationEngine
 from core.context import load_context
 from core.deployment_engine import DeploymentEngine
 from core.fleet import collect_remote, deploy_module, fleet_issues, fleet_lines, shared_subnets
+from core.host_discovery import discover_network
 from core.inventory import load_inventory
 from core.logger import DEFAULT_LOG_DIR, setup_logging, tail_log
 from core.module_manager import ModuleManager
@@ -36,9 +39,30 @@ from core.validation_engine import ValidationEngine
 
 
 # ------------------------------------------------------------------ вывод
+def _positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("ожидается целое число") from exc
+    if not 1 <= parsed <= 262144:
+        raise argparse.ArgumentTypeError("значение должно быть от 1 до 262144")
+    return parsed
+
+
+def _positive_timeout(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("ожидается число секунд") from exc
+    if not math.isfinite(parsed) or not 0 < parsed <= 3600:
+        raise argparse.ArgumentTypeError("таймаут должен быть от 0 до 3600 секунд")
+    return parsed
+
+
 def _print_snapshot(snapshot: Snapshot) -> None:
     system = snapshot.system
     print(f"Система:      {system.label} ({system.arch}, ядро {system.kernel})")
+    print(f"Семейство:    {system.distro_family or 'неизвестно'}")
     print(f"Хост:         {system.hostname}")
     print(f"Пакеты:       {system.package_manager or 'неизвестно'}")
     print(f"Снято:        {snapshot.captured_at}")
@@ -221,6 +245,32 @@ def cmd_discover(args) -> int:
         print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
     else:
         _print_snapshot(snapshot)
+    return 0
+
+
+def cmd_network_scan(args) -> int:
+    snapshot, _topology, _modules, _view = load_context()
+    scan = discover_network(
+        snapshot, max_hosts=args.max_hosts, timeout=args.timeout,
+        extra_networks=args.network or (),
+    )
+    if args.json:
+        print(json.dumps({
+            "method": scan.method,
+            "networks": scan.networks,
+            "hosts": [host.__dict__ for host in scan.hosts],
+            "warnings": scan.warnings,
+        }, ensure_ascii=False, indent=2))
+    else:
+        print(f"Метод: {scan.method or 'ARP/NDP'}")
+        print(f"Подсети: {', '.join(scan.networks) or 'не найдены'}")
+        print(f"Обнаружено узлов: {len(scan.hosts)}")
+        for host in scan.hosts:
+            status = "доступен" if host.state == "up" else "в ARP/NDP"
+            details = ", ".join(part for part in (host.mac, host.method) if part)
+            print(f"  {host.address:16} {status:12} {details}")
+        for warning in scan.warnings:
+            print(f"! {warning}")
     return 0
 
 
@@ -467,6 +517,16 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("discover", help="обнаруженное окружение")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_discover)
+
+    p = sub.add_parser("network-scan", help="активно найти узлы подключённых подсетей")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--max-hosts", type=_positive_int, default=4096,
+                   help="максимальное число адресов для сканирования (по умолчанию: 4096)")
+    p.add_argument("--timeout", type=_positive_timeout, default=180,
+                   help="таймаут сканирования в секундах")
+    p.add_argument("--network", action="append", metavar="CIDR",
+                   help="дополнительная IPv4-подсеть; можно указать несколько раз")
+    p.set_defaults(func=cmd_network_scan)
 
     p = sub.add_parser("topology", help="модель топологии и конфликты")
     p.add_argument("--json", action="store_true")

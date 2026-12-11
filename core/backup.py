@@ -13,6 +13,7 @@ import logging
 import os
 import shutil
 import tempfile
+import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -46,10 +47,24 @@ class BackupSet:
             "created": datetime.now().isoformat(timespec="seconds"),
             "entries": [asdict(e) for e in self.entries],
         }
-        self.directory.mkdir(parents=True, exist_ok=True)
-        self.manifest_path().write_text(
-            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.directory, 0o700)
+        fd, tmp = tempfile.mkstemp(prefix=".manifest.", dir=str(self.directory))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                os.fchmod(fh.fileno(), 0o600)
+                fh.write(json.dumps(data, ensure_ascii=False, indent=2))
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.manifest_path())
+            dir_fd = os.open(self.directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
 
     @classmethod
     def load(cls, directory: Path) -> "BackupSet":
@@ -74,6 +89,12 @@ class BackupManager:
         self.stamp = stamp or datetime.now().strftime("%Y%m%d-%H%M%S")
         self.backup_set = BackupSet(directory=self.root / self.stamp)
 
+    def begin(self) -> None:
+        """Начать отдельную транзакцию, сохранив предыдущие резервные копии."""
+        if self.backup_set.entries or self.backup_set.directory.exists():
+            self.stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f") + "-" + uuid.uuid4().hex[:6]
+            self.backup_set = BackupSet(directory=self.root / self.stamp)
+
     def _copy_target(self, src: Path) -> Path:
         """Путь копии внутри каталога бэкапа.
 
@@ -88,13 +109,23 @@ class BackupManager:
         parts = [part for part in rest.split("/") if part not in ("", ".", "..")]
         if not parts:
             parts = ["файл"]
-        return self.backup_set.directory.joinpath(*parts)
+        # Отдельный каталог на каждую запись важен: если один файл меняют
+        # несколько модулей в одной транзакции, промежуточный бэкап не должен
+        # затереть исходное содержимое.
+        index = len(self.backup_set.entries) + 1
+        return self.backup_set.directory / f"entry-{index:04d}" / Path(*parts)
 
     # -- копирование -------------------------------------------------
     def backup(self, path: str | Path) -> BackupEntry:
         """Сохранить файл (или факт его отсутствия) до изменения."""
-        src = Path(path)
+        # Атомарная замена пути-симлинка меняет саму ссылку, а не файл,
+        # на который она указывает. Канонизируем цель до создания бэкапа.
+        src = Path(path).resolve(strict=False)
+        self.backup_set.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.backup_set.directory, 0o700)
         existed = src.exists()
+        if existed and not (src.is_file() or src.is_dir()):
+            raise OSError(f"неподдерживаемый тип файла для бэкапа: {src}")
         entry = BackupEntry(
             original=str(src),
             backup="",
@@ -114,12 +145,14 @@ class BackupManager:
         else:
             log.info("файла ещё нет (запомнено для отката): %s", src)
         self.backup_set.entries.append(entry)
+        # Манифест фиксируется до того, как write() начнёт менять оригинал.
+        self.backup_set.save_manifest()
         return entry
 
     # -- запись ------------------------------------------------------
     def write(self, path: str | Path, content: str, mode: int = 0o644) -> bool:
         """Записать файл атомарно (с копией). False, если содержимое то же."""
-        dest = Path(path)
+        dest = Path(path).resolve(strict=False)
         if dest.is_file():
             old = dest.read_text(encoding="utf-8", errors="replace")
             if old == content:
@@ -131,8 +164,15 @@ class BackupManager:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(content)
+                fh.flush()
+                os.fsync(fh.fileno())
             os.chmod(tmp, mode)
             os.replace(tmp, dest)
+            dir_fd = os.open(dest.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)

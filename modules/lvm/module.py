@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 
+from core.topology import Conflict
 from modules.base import BaseModule, CheckResult, CommandAction, ModulePlan
 from modules.raid.module import free_disks, safe_disks
 
@@ -45,24 +46,44 @@ class LvmModule(BaseModule):
         lv = str(plan.settings.get("lv", "") or "")
         size = str(plan.settings.get("size", "1G") or "1G")
         if not (pv and vg and lv):
+            if any((pv, vg, lv)):
+                plan.warnings.append("LVM не настроен: нужны pv, vg и lv")
+                plan.conflicts.append(Conflict(
+                    "incomplete-lvm", "critical",
+                    "Для создания LVM нужно задать pv, vg и lv",
+                ))
             return []
         # диск из --set должен быть в списке свободных: иначе pvcreate стирает
         # подписи ФС/разделы системного диска
         safe = safe_disks(plan, [pv])
         if not safe:
             plan.warnings.append(f"pvcreate не выполняется: {pv} не свободен")
+            plan.conflicts.append(Conflict(
+                "unsafe-storage", "critical",
+                f"LVM PV {pv} не прошёл проверку свободного диска",
+            ))
             return []
         pv = safe[0]
         for name, value in (("vg", vg), ("lv", lv)):
             if not NAME_RE.match(value):
                 plan.warnings.append(f"недопустимое имя {name}: {value!r}")
+                plan.conflicts.append(Conflict(
+                    "invalid-lvm-name", "critical",
+                    f"Недопустимое имя LVM {name}: {value!r}",
+                ))
                 return []
         if not re.match(r"^[0-9]+(\.[0-9]+)?[KMGTPkmgtp%]?$", size):
             plan.warnings.append(f"недопустимый размер LV: {size!r}")
+            plan.conflicts.append(Conflict(
+                "invalid-lvm-size", "critical",
+                f"Недопустимый размер логического тома: {size!r}",
+            ))
             return []
         return [
-            CommandAction(f"pvcreate {pv}", ["pvcreate", pv]),
-            CommandAction(f"vgcreate {vg} {pv}", ["vgcreate", vg, pv]),
+            CommandAction(f"pvcreate {pv}", ["pvcreate", pv],
+                          rollback_argv=["pvremove", "-ff", "-y", pv]),
+            CommandAction(f"vgcreate {vg} {pv}", ["vgcreate", vg, pv],
+                          rollback_argv=["vgremove", "-f", vg]),
             CommandAction(f"lvcreate {lv} в {vg}", ["lvcreate", "-n", lv, "-L", size, vg],
                           rollback_argv=["lvremove", "-f", f"{vg}/{lv}"]),
         ]

@@ -66,6 +66,41 @@ class BackupTest(unittest.TestCase):
             self.assertEqual(len(loaded.entries), 1)
             self.assertEqual(loaded.entries[0].original, str(target))
 
+    def test_repeated_write_keeps_original_for_full_transaction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "service.conf"
+            target.write_text("original\n", encoding="utf-8")
+            backup = BackupManager(root=Path(tmp) / "backups", stamp="test")
+            backup.write(target, "first change\n")
+            backup.write(target, "second change\n")
+            self.assertEqual(len(backup.backup_set.entries), 2)
+            self.assertEqual(backup.restore_all(), [])
+            self.assertEqual(target.read_text(encoding="utf-8"), "original\n")
+
+    def test_manifest_and_backup_directory_are_private(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "service.conf"
+            target.write_text("original\n", encoding="utf-8")
+            backup = BackupManager(root=Path(tmp) / "backups", stamp="private")
+            backup.write(target, "changed\n")
+            manifest = backup.backup_set.manifest_path()
+            self.assertEqual(manifest.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(backup.backup_set.directory.stat().st_mode & 0o777, 0o700)
+
+    def test_symlink_write_updates_referent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "real.conf"
+            link = root / "service.conf"
+            target.write_text("old\n", encoding="utf-8")
+            link.symlink_to(target)
+            backup = BackupManager(root=root / "backups", stamp="links")
+            backup.write(link, "new\n")
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(target.read_text(encoding="utf-8"), "new\n")
+            self.assertEqual(backup.restore_all(), [])
+            self.assertEqual(target.read_text(encoding="utf-8"), "old\n")
+
 
 if __name__ == "__main__":
     unittest.main()

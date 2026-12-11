@@ -232,7 +232,9 @@ class TopologyEngine:
         for route in snapshot.routes:
             route_id = (
                 f"route:{route.family}:{route.table}:{route.dst}"
-                f":{route.dev or '-'}:{route.metric or 0}"
+                f":{route.gateway or '-'}:{route.dev or '-'}"
+                f":{route.metric if route.metric is not None else '-'}"
+                f":{route.prefsrc or '-'}:{route.protocol or '-'}"
             )
             if route_id in nodes:
                 continue
@@ -247,6 +249,8 @@ class TopologyEngine:
                     "metric": route.metric,
                     "protocol": route.protocol,
                     "table": route.table,
+                    "family": route.family,
+                    "prefsrc": route.prefsrc,
                 },
                 source="iproute2",
             ))
@@ -461,25 +465,44 @@ class TopologyEngine:
                         nodes=[vpn_id, local_id],
                     ))
 
-        # 5. маршруты: несколько default или дубли
-        defaults = [n for n in nodes.values() if n.kind == "route" and n.params.get("dst") == "default"]
-        if len(defaults) > 1:
-            conflicts.append(Conflict(
-                kind="route-conflict",
-                severity="warning",
-                message=f"Несколько маршрутов по умолчанию ({len(defaults)}): проверьте приоритеты",
-                nodes=[n.id for n in defaults],
-            ))
+        # 5. маршруты: одинаково приоритетные default и точные дубликаты.
+        # IPv4/IPv6 и разные routing tables имеют независимый выбор маршрута;
+        # multicast- и прочие маршруты на разных интерфейсах тоже не дубли.
+        defaults: dict[tuple, list[TopoNode]] = {}
+        for node in nodes.values():
+            if node.kind != "route" or node.params.get("dst") not in (
+                    "default", "0.0.0.0/0", "::/0"):
+                continue
+            key = (node.params.get("family"), node.params.get("table"),
+                   node.params.get("metric"))
+            defaults.setdefault(key, []).append(node)
+        for (family, table, metric), routes in defaults.items():
+            if len(routes) > 1:
+                family_label = f"IPv{family}" if family in (4, 6) else "IP"
+                conflicts.append(Conflict(
+                    kind="route-conflict",
+                    severity="warning",
+                    message=(f"Несколько маршрутов по умолчанию {family_label} "
+                             f"с одинаковой метрикой в таблице {table} "
+                             f"(метрика {metric}): проверьте next-hop"),
+                    nodes=[node.id for node in routes],
+                ))
         seen_routes: dict[tuple, str] = {}
         for node in nodes.values():
             if node.kind != "route":
                 continue
-            key = (node.params.get("dst"), node.params.get("table"), node.params.get("metric"))
+            key = (
+                node.params.get("family"), node.params.get("dst"),
+                node.params.get("table"), node.params.get("metric"),
+                node.params.get("dev"), node.params.get("gateway"),
+                node.params.get("prefsrc"), node.params.get("protocol"),
+            )
             if key in seen_routes:
                 conflicts.append(Conflict(
                     kind="route-conflict",
                     severity="warning",
-                    message=f"Дублирующийся маршрут: {node.params.get('dst')} table={node.params.get('table')}",
+                    message=(f"Повторяющийся маршрут: {node.params.get('dst')} "
+                             f"table={node.params.get('table')} dev={node.params.get('dev') or '-'}"),
                     nodes=[seen_routes[key], node.id],
                 ))
             seen_routes[key] = node.id

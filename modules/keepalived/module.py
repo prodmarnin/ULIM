@@ -62,8 +62,14 @@ def choose_vip(network: ipaddress.IPv4Network, occupied: set[str]) -> ipaddress.
             occupied_ips.add(ipaddress.ip_address(text))
         except ValueError:
             continue
-    hosts = list(network.hosts())
-    for ip in reversed(hosts[-50:]):
+    if network.prefixlen < 31:
+        first = int(network.network_address) + 1
+        last = int(network.broadcast_address) - 1
+    else:
+        first = int(network.network_address)
+        last = int(network.broadcast_address)
+    for value in range(last, max(first - 1, last - 50), -1):
+        ip = ipaddress.IPv4Address(value)
         if ip not in occupied_ips:
             return ip
     return None

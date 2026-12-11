@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -39,21 +40,44 @@ class StateStore:
             # чужой/битый формат: не падаем на setdefault, начинаем с чистого
             log.warning("файл состояния %s не словарь: начинаем с пустого", self.path)
             data = {}
+        components = data.get("components")
+        if not isinstance(components, dict):
+            log.warning("раздел components в %s повреждён: начинаем с пустого", self.path)
+            data["components"] = {}
+        else:
+            data["components"] = {
+                key: value for key, value in components.items() if isinstance(value, dict)
+            }
         self.data = data
         self.data.setdefault("components", {})
         return self
 
     def save(self) -> None:
+        tmp = ""
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(
-                json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-            os.chmod(self.path, 0o600)
+            fd, tmp = tempfile.mkstemp(prefix=f".{self.path.name}.", dir=str(self.path.parent))
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                os.fchmod(fh.fileno(), 0o600)
+                fh.write(json.dumps(self.data, ensure_ascii=False, indent=2))
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.path)
+            dir_fd = os.open(self.path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
         except OSError as exc:
             # состояние — вспомогательное: применение из-за него не срываем,
             # но и не молчим (иначе «почему компонент не помечен» не отладить).
             log.warning("состояние не сохранено в %s: %s", self.path, exc)
+        finally:
+            if tmp and os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError as exc:
+                    log.warning("временный файл состояния %s не удалён: %s", tmp, exc)
 
     # -- компоненты ---------------------------------------------------
     def get(self, module_id: str) -> dict:

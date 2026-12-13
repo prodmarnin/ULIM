@@ -62,16 +62,23 @@ def find_free_range(
             continue
         if ip.version == network.version and ip in network:
             reserved_ips.add(int(ip))
-    start = last - size + 1
-    while start >= first:
-        end = start + size - 1
-        conflicts = [ip for ip in reserved_ips if start <= ip <= end]
-        if not conflicts:
-            import ipaddress
-            return ipaddress.ip_address(start), ipaddress.ip_address(end)
-        # Перепрыгиваем все старты, чьи блоки всё ещё пересекали нижний
-        # конфликтующий адрес.
-        start = min(conflicts) - size
+    # Ищем промежутки между занятыми адресами (и границами сети) и берём
+    # самый верхний, куда влезает size адресов. Старый спуск «от конфликта
+    # на size вниз» мог проскочить подходящий промежуток и вернуть None.
+    points = sorted(reserved_ips)
+    gaps: list[tuple[int, int]] = []
+    prev = first - 1
+    for point in points:
+        if point - 1 >= prev + 1:
+            gaps.append((prev + 1, point - 1))
+        prev = max(prev, point)
+    if last >= prev + 1:
+        gaps.append((prev + 1, last))
+    for start, end in reversed(gaps):
+        if end - start + 1 >= size:
+            import ipaddress as _ipaddress
+
+            return _ipaddress.ip_address(end - size + 1), _ipaddress.ip_address(end)
     return None
 
 
@@ -186,6 +193,39 @@ def read_text(path: str) -> str:
         return Path(path).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
+
+
+_DISTRO_PREFERRED_SERVICES: dict[str, list[str]] = {
+    "alt": [
+        "bind",
+        "prometheus-node_exporter",
+        "podman.socket",
+        "podman",
+        "httpd2",
+        "php8.3-fpm",
+        "php8.2-fpm",
+        "php8.1-fpm",
+        "smb",
+    ],
+    "debian": [
+        "named",
+        "prometheus-node-exporter",
+        "docker",
+        "apache2",
+        "redis-server",
+        "smbd",
+        "ssh",
+    ],
+    "redhat": [
+        "named",
+        "prometheus-node-exporter",
+        "docker",
+        "httpd",
+        "redis",
+        "smb",
+        "sshd",
+    ],
+}
 
 
 class BaseModule:
@@ -320,12 +360,25 @@ class BaseModule:
 
         Пакеты разных дистрибутивов дают разные юниты (smb/smbd,
         redis/redis-server, node_exporter/prometheus-node-exporter). Сначала
-        проверяем, какой из них реально есть в системе, иначе берём первый —
-        он должен быть именем для «родного» дистрибутива.
+        проверяем, какой из них реально есть в системе, иначе берём
+        предпочтительный для текущего дистрибутива, либо первый кандидат.
         """
+        if not candidates:
+            return ""
         for unit in candidates:
             if which("systemctl") and run(["systemctl", "cat", unit], timeout=5).returncode == 0:
                 return unit
+        try:
+            from core.system import detect_system
+
+            sysinfo = detect_system()
+            family = sysinfo.distro_family if sysinfo.distro_family != "unknown" else sysinfo.distro_id.lower()
+            preferred = _DISTRO_PREFERRED_SERVICES.get(family, [])
+            for pref in preferred:
+                if pref in candidates:
+                    return pref
+        except Exception:
+            pass
         return candidates[0]
 
     @staticmethod

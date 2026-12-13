@@ -42,10 +42,25 @@ class DnsmasqModule(BaseModule):
             ))
             return plan
         iface = candidates[0]
-        plan.assumptions.append(
-            f"LAN-интерфейс выбран как {iface.name} (первый UP с IPv4 без маршрута по умолчанию). "
-            "Если это не так, его можно выбрать вручную."
-        )
+        # Если ARP-соседи есть только на одном кандидате, это и есть сеть,
+        # где обслуживаются клиенты (на роутере первый интерфейс может быть
+        # внешним — в тесте на ALT dnsmasq встал на адрес в сторону ISP).
+        counts = {
+            cand.name: len(view.snapshot.neighbours_for(cand.name))
+            for cand in candidates
+        }
+        with_neighbours = [name for name, count in counts.items() if count]
+        if len(with_neighbours) == 1:
+            iface = next(cand for cand in candidates if cand.name == with_neighbours[0])
+            plan.assumptions.append(
+                f"LAN-интерфейс выбран как {iface.name}: только на нём есть ARP-соседи"
+            )
+        else:
+            plan.assumptions.append(
+                f"LAN-интерфейс выбран как {iface.name} (первый UP с IPv4 без маршрута по умолчанию). "
+                "Если это не так, можно переопределить: --set dnsmasq:interface=... "
+                "--set dnsmasq:address=... --set dnsmasq:subnet=..."
+            )
         iface_v4 = [a for a in iface.ipv4() if a.scope == "global"]
         if not iface_v4:
             plan.conflicts.append(Conflict(
@@ -123,8 +138,12 @@ class DnsmasqModule(BaseModule):
             "log-dhcp",
         ]
         if "dhcp_start" in s:
+            try:
+                netmask = str(ipaddress.ip_network(s["subnet"], strict=False).netmask)
+            except ValueError:
+                netmask = s.get("netmask", "255.255.255.0")
             lines.append(
-                f"dhcp-range={s['dhcp_start']},{s['dhcp_end']},{s['netmask']},12h"
+                f"dhcp-range={s['dhcp_start']},{s['dhcp_end']},{netmask},12h"
             )
         lines += [
             f"dhcp-option=option:router,{s['address']}",

@@ -13,7 +13,7 @@ import tempfile
 from pathlib import Path
 
 from core.topology import Conflict
-from modules.base import BaseModule, CheckResult, FileChange, ModulePlan
+from modules.base import BaseModule, CheckResult, FileChange, ModulePlan, read_text
 
 CONFIG = "/etc/frr/frr.conf"
 DAEMONS = "/etc/frr/daemons"
@@ -92,6 +92,23 @@ class FrrModule(BaseModule):
             lines.append("!")
         return [FileChange(path=CONFIG, content="\n".join(lines) + "\n",
                            reason="базовая конфигурация FRR")]
+
+    def prepare_apply(self, plan: ModulePlan) -> list[FileChange]:
+        # Если OSPF включен, нужно включить ospfd в daemons
+        if plan.settings.get("enable_ospf"):
+            files = self.render(plan)
+            # Проверяем, есть ли файл daemons и включен ли ospfd
+            daemons_content = read_text(DAEMONS)
+            if "ospfd=no" in daemons_content:
+                # Заменяем ospfd=no на ospfd=yes
+                new_content = daemons_content.replace("ospfd=no", "ospfd=yes")
+                files.append(FileChange(
+                    path=DAEMONS,
+                    content=new_content,
+                    reason="включение ospfd для OSPF"
+                ))
+            return files
+        return self.render(plan)
 
     def validate_static(self, files: list[FileChange]) -> list[CheckResult]:
         vtysh = self.tool("vtysh")

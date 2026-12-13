@@ -44,6 +44,11 @@ class NodeExporterModule(BaseModule):
     def render(self, plan: ModulePlan) -> list:
         return []
 
+    def prepare_apply(self, plan: ModulePlan) -> list:
+        self.service = self.detect_service(
+            "prometheus-node-exporter", "prometheus-node_exporter", "node_exporter")
+        return super().prepare_apply(plan)
+
     def health(self, plan: ModulePlan | None = None) -> list[CheckResult]:
         from core.validation_engine import ValidationEngine
 

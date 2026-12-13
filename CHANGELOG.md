@@ -3,6 +3,37 @@
 Формат: [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии по [SemVer](https://semver.org/lang/ru/).
 
+## [Не выпущено]
+
+### Исправлено
+
+- sshd: путь конфига по дистрибутиву (`/etc/openssh/sshd_config` на ALT,
+  drop-in `/etc/ssh/sshd_config.d/ulim.conf` на Fedora/Debian), проверка
+  `sshd -t` читает основной конфиг текущего дистрибутива.
+- Выбор systemd-юнита: `detect_service` при отсутствии юнита в системе берёт
+  предпочтительное имя дистрибутива (ALT: bind, prometheus-node_exporter,
+  podman.socket…), а модули bind, node-exporter и docker повторно определяют
+  юнит после установки пакетов.
+- frr: при `enable_ospf=true` в `/etc/frr/daemons` включается `ospfd=yes`.
+- samba-dc: служба включается/перезапускается только после provision (или
+  если домен уже создан), а не до него.
+- dnsmasq: LAN-интерфейс выбирается по ARP-соседям, если они есть только на
+  одном кандидате; диапазон DHCP ищется по свободным промежуткам подсети
+  (не теряет `dhcp-range` при фрагментированных занятых адресах).
+- nat: проброс портов (DNAT) через firewalld `--add-forward-port` или
+  nftables `dnat to`; `reconfigure` пересобирает правила после `--set`.
+- nginx: reverse proxy (`proxy_pass`), basic auth (`auth_user`/`auth_password`,
+  htpasswd со схемой SHA), дополнительные `server_names`.
+- nfs-client: `.mount`-юнит попадает в службы и реально включается; health
+  проверяет и юнит.
+- wireguard: `--set wireguard:subnet=...` выравнивает адреса сервера/клиента,
+  дополнительные пиры (`peer_public_key`, `peer_endpoint`, `peer_allowed_ips`)
+  для связки узлов.
+
+### Проверено
+
+- 170 unittest на Fedora (включая `tests/test_alt_compat.py`).
+
 ## [0.3.1] — 2026-12-12
 
 ### Исправлено

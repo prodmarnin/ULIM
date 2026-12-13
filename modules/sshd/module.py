@@ -11,9 +11,37 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
+from core.system import detect_system
 from modules.base import BaseModule, CheckResult, FileChange, ModulePlan, read_text
 
-CONFIG = "/etc/ssh/sshd_config.d/ulim.conf"
+
+# Дистрибутив-зависимые пути конфигурации sshd
+# Fedora/RHEL: /etc/ssh/sshd_config.d/ включается через Include в main конфиге
+# ALT Linux: читает /etc/openssh/sshd_config напрямую, Include может отсутствовать
+_DISTRO_CONFIG_PATHS = {
+    "alt": "/etc/openssh/sshd_config",
+    "debian": "/etc/ssh/sshd_config.d/ulim.conf",
+    "redhat": "/etc/ssh/sshd_config.d/ulim.conf",
+    "default": "/etc/ssh/sshd_config.d/ulim.conf",
+}
+
+
+def get_sshd_config_path() -> str:
+    """Возвратить правильный путь к конфигу sshd для текущего дистрибутива."""
+    system = detect_system()
+    distro_id = system.distro_id.lower()
+    distro_family = system.distro_family
+    # Прямое соответствие по ID
+    if distro_id in _DISTRO_CONFIG_PATHS:
+        return _DISTRO_CONFIG_PATHS[distro_id]
+    # По семейству
+    if distro_family in _DISTRO_CONFIG_PATHS:
+        return _DISTRO_CONFIG_PATHS[distro_family]
+    # По умолчанию
+    return _DISTRO_CONFIG_PATHS["default"]
+
+
+CONFIG = get_sshd_config_path()
 HEADER = "# Управляется ULIM (linux-infra-manager). Не редактировать вручную.\n"
 
 
@@ -65,9 +93,13 @@ LoginGraceTime {s['login_grace_time']}
         binary = self.tool("sshd")
         if not binary:
             return [CheckResult("sshd -t", None, "sshd не установлен")]
-        main = Path("/etc/ssh/sshd_config")
+        # Основной конфиг зависит от дистрибутива
+        if CONFIG == "/etc/openssh/sshd_config":
+            main = Path(CONFIG)
+        else:
+            main = Path("/etc/ssh/sshd_config")
         if not main.is_file():
-            return [CheckResult("sshd -t", None, "нет /etc/ssh/sshd_config")]
+            return [CheckResult("sshd -t", None, f"нет {main}")]
         change = next((f for f in files if f.path == CONFIG), None)
         if change is None:
             return []

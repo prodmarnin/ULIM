@@ -68,10 +68,25 @@ WantedBy=multi-user.target
         self.service = plan.settings.get("unit")  # enable --now после записи
         return files
 
+    def prepare_apply(self, plan: ModulePlan) -> list[FileChange]:
+        # render() заполняет plan.settings["unit"]; без этой строки
+        # DeploymentEngine не знал, какой .mount включать, и юнит не создавался.
+        files = super().prepare_apply(plan)
+        self.service = plan.settings.get("unit") if plan.settings.get("server") else None
+        if self.service:
+            plan.service_actions = ["enable", "restart"]
+        return files
+
     def health(self, plan: ModulePlan | None = None) -> list[CheckResult]:
         from core.system import run
 
         mountpoint = (plan.settings.get("mountpoint") if plan else None) or "/mnt/nfs"
         out = run(["mountpoint", "-q", mountpoint], timeout=5)
-        return [CheckResult(f"точка монтирования {mountpoint}", out.returncode == 0,
-                            "смонтировано" if out.returncode == 0 else "не смонтировано")]
+        results = [CheckResult(f"точка монтирования {mountpoint}", out.returncode == 0,
+                               "смонтировано" if out.returncode == 0 else "не смонтировано")]
+        unit = plan.settings.get("unit") if plan else None
+        if unit:
+            active = run(["systemctl", "is-active", unit], timeout=5)
+            results.append(CheckResult(f"служба {unit}", active.returncode == 0,
+                                       active.stdout.strip() or "inactive"))
+        return results

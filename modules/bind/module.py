@@ -130,6 +130,10 @@ class BindModule(BaseModule):
         """Хост-путь для пути, видимого named (с учётом chroot)."""
         return f"{self.prefix}{inside}"
 
+    def prepare_apply(self, plan: ModulePlan) -> list[FileChange]:
+        self.service = self.detect_service("named", "bind")
+        return super().prepare_apply(plan)
+
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
         plan = ModulePlan(self.id, self.title)
         candidates = view.lan_candidates()

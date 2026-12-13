@@ -73,6 +73,9 @@ class SambaDcModule(BaseModule):
             "Без пароля администратора ничего не выполняется: --set samba-dc:admin_password=..."
         )
         plan.commands = self._commands(plan)
+        # Только если есть пароль, включаем и перезапускаем службу
+        if plan.settings.get("admin_password"):
+            plan.service_actions = ["enable", "restart"]
         plan.notes.append("Проверка: samba-tool domain level show после применения")
         return plan
 
@@ -82,10 +85,7 @@ class SambaDcModule(BaseModule):
             return []
         realm = plan.settings.get("realm", "")
         short = plan.settings.get("domain", "")
-        tool = self.tool("samba-tool") or self.tool("samba-tool-plus")
-        if not tool:
-            plan.warnings.append("samba-tool не найден: установите samba-common-tools или netcmdplus")
-            return []
+        tool = self.tool("samba-tool") or self.tool("samba-tool-plus") or "samba-tool"
         commands: list[CommandAction] = []
         conf = Path(CONFIG)
         if Path("/var/lib/samba/private/sam.ldb").exists():
@@ -112,7 +112,19 @@ class SambaDcModule(BaseModule):
 
     def reconfigure(self, plan: ModulePlan) -> list:
         plan.commands = self._commands(plan)
+        if plan.settings.get("admin_password") or Path("/var/lib/samba/private/sam.ldb").exists():
+            plan.service_actions = ["enable", "restart"]
+        else:
+            plan.service_actions = []
         return []
+
+    def prepare_apply(self, plan: ModulePlan) -> list:
+        plan.commands = self._commands(plan)
+        if plan.settings.get("admin_password") or Path("/var/lib/samba/private/sam.ldb").exists():
+            plan.service_actions = ["enable", "restart"]
+        else:
+            plan.service_actions = []
+        return super().prepare_apply(plan)
 
     def render(self, plan: ModulePlan) -> list:
         return []  # provision создаёт конфигурацию сам

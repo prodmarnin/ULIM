@@ -52,6 +52,10 @@ class DockerModule(BaseModule):
                                 reason="без баннера podman-docker"))
         return files
 
+    def prepare_apply(self, plan: ModulePlan) -> list[FileChange]:
+        self.service = self.detect_service("docker", "podman.socket")
+        return super().prepare_apply(plan)
+
     def validate_static(self, files: list[FileChange]) -> list[CheckResult]:
         results = []
         for change in files:

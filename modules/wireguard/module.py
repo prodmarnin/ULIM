@@ -170,9 +170,22 @@ class WireguardModule(BaseModule):
         if "subnet" not in s or s.get("keys_pending"):
             return []
         subnet = s["subnet"]
+        prefix = ipaddress.ip_network(subnet, strict=False).prefixlen
         client_name = f"{s['hostname']}"
+        # Дополнительный пир (связка двух роутеров/офисов): задаётся явно
+        # --set wireguard:peer_public_key=... [peer_endpoint=...] [peer_allowed_ips=...]
+        peer_block = ""
+        if s.get("peer_public_key"):
+            peer_block = (
+                f"\n[Peer]\n# узел {s.get('peer_name', 'peer')}\n"
+                f"PublicKey = {s['peer_public_key']}\n"
+                f"AllowedIPs = {s.get('peer_allowed_ips') or subnet}\n"
+            )
+            if s.get("peer_endpoint"):
+                peer_block += f"Endpoint = {s['peer_endpoint']}\n"
+            peer_block += "PersistentKeepalive = 25\n"
         server = HEADER + f"""[Interface]
-Address = {s['server_ip']}/24
+Address = {s['server_ip']}/{prefix}
 ListenPort = {s['listen_port']}
 PrivateKey = {s['server_private']}
 
@@ -180,10 +193,10 @@ PrivateKey = {s['server_private']}
 # клиент {client_name}
 PublicKey = {s['client_public']}
 AllowedIPs = {s['client_ip']}/32
-"""
+""" + peer_block
         endpoint = f"{s['endpoint']}:{s['listen_port']}" if s.get("endpoint") else "ВАШ_ВНЕШНИЙ_IP:порт"
         client = HEADER + f"""[Interface]
-Address = {s['client_ip']}/24
+Address = {s['client_ip']}/{prefix}
 DNS = {s['server_ip']}
 PrivateKey = {s['client_private']}
 
@@ -201,6 +214,29 @@ PersistentKeepalive = 25
         if not self.has_wg_quick:
             files.extend(self._own_unit(IFACE))
         return files
+
+    def reconfigure(self, plan: ModulePlan) -> list[FileChange]:
+        """--set wireguard:subnet=... выравнивает адреса внутри подсети.
+
+        Нужно для связки двух машин: на обеих задаётся одна подсеть
+        (например, 10.66.0.0/24), адрес сервера .1/.2 и ключи пиров.
+        """
+        subnet = plan.settings.get("subnet")
+        if subnet:
+            try:
+                net = ipaddress.ip_network(subnet, strict=False)
+            except ValueError:
+                net = None
+            if net is not None:
+                for key, offset in (("server_ip", 1), ("client_ip", 2)):
+                    value = plan.settings.get(key)
+                    try:
+                        inside = value and ipaddress.ip_address(value) in net
+                    except ValueError:
+                        inside = False
+                    if not inside:
+                        plan.settings[key] = str(net.network_address + offset)
+        return self.render(plan)
 
     @staticmethod
     def _own_unit(iface: str) -> list[FileChange]:

@@ -109,34 +109,80 @@ class NginxModule(BaseModule):
             v4 = [a for a in iface[0].ipv4() if a.scope == "global"]
             plan.settings["address"] = v4[0].address if v4 else ""
             plan.notes.append(f"Доступен в сети через {iface[0].name} ({plan.settings['address']})")
+        # reverse proxy и basic auth задаются через --set:
+        #   nginx:proxy_pass=http://192.168.100.2:80
+        #   nginx:auth_user=admin nginx:auth_password=...
+        #   nginx:server_names=web.au-team.irpo
+        plan.settings.setdefault("proxy_pass", "")
+        plan.settings.setdefault("auth_user", "")
+        plan.settings.setdefault("auth_password", "")
+        plan.settings.setdefault("server_names", "")
         plan.notes.append(f"Конфиг: {self.conf_path} (каталог include из nginx.conf)")
         plan.service_actions = ["enable", "restart"]
         return plan
+
+    def reconfigure(self, plan: ModulePlan) -> list[FileChange]:
+        if plan.settings.get("auth_user") and not plan.settings.get("auth_password"):
+            plan.warnings.append("auth_user задан без auth_password: basic auth не будет включён")
+        return self.render(plan)
 
     def render(self, plan: ModulePlan) -> list[FileChange]:
         s = plan.settings
         if "port" not in s:
             return []
+        extra_names = " ".join(
+            name.strip() for name in str(s.get("server_names", "")).split(",") if name.strip()
+        )
+        server_name = f"{s['server_name']} localhost" + (f" {extra_names}" if extra_names else "")
+        proxy = str(s.get("proxy_pass", "")).strip()
+        auth_user = str(s.get("auth_user", "")).strip()
+        auth_password = str(s.get("auth_password", ""))
+        auth_block = ""
+        files: list[FileChange] = []
+        if auth_user and auth_password:
+            import base64
+            import hashlib
+
+            digest = base64.b64encode(hashlib.sha1(auth_password.encode()).digest()).decode()
+            auth_file = "/etc/nginx/.htpasswd-ulim"
+            auth_block = (f"    auth_basic \"ULIM\";\n"
+                          f"    auth_basic_user_file {auth_file};\n")
+            files.append(FileChange(
+                path=auth_file,
+                content=f"{auth_user}:{{SHA}}{digest}\n",
+                mode=0o600,
+                reason="пароль basic auth для nginx",
+            ))
+        if proxy:
+            location = (f"    location / {{\n"
+                        f"{auth_block}"
+                        f"        proxy_pass {proxy};\n"
+                        f"        proxy_set_header Host $host;\n"
+                        f"        proxy_set_header X-Real-IP $remote_addr;\n"
+                        f"    }}\n")
+        else:
+            location = ("    location / {\n"
+                        f"{auth_block}"
+                        "        try_files $uri $uri/ =404;\n"
+                        "    }\n")
         content = HEADER + f"""server {{
     listen {s['port']};
     listen [::]:{s['port']};
-    server_name {s['server_name']} localhost;
+    server_name {server_name};
 
     root {s['root']};
     index index.html;
 
-    location / {{
-        try_files $uri $uri/ =404;
-    }}
-
+{location}
     location = /ulim-status {{
         default_type text/plain;
         return 200 "ULIM nginx OK\\n";
     }}
 }}
 """
-        return [FileChange(path=self.conf_path, content=content,
-                           reason="конфигурация виртуального хоста nginx")]
+        files.insert(0, FileChange(path=self.conf_path, content=content,
+                                   reason="конфигурация виртуального хоста nginx"))
+        return files
 
     def validate_static(self, files: list[FileChange]) -> list[CheckResult]:
         binary = self.tool("nginx")

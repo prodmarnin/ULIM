@@ -38,6 +38,7 @@ class NatModule(BaseModule):
 
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
         plan = ModulePlan(self.id, self.title)
+        plan.settings["forward_ports"] = ""
         primary = view.primary_interface()
         if primary is None:
             plan.conflicts.append(Conflict(
@@ -110,8 +111,42 @@ class NatModule(BaseModule):
                 ))
             plan.notes.append(f"firewalld не активен: правила nftables в {NFT}")
         plan.warnings.append("Это меняет сетевую роль машины (включает forwarding) — подтвердите осознанно")
+        if self._parse_forward(plan.settings.get("forward_ports")):
+            plan.notes.append("Проброс портов (DNAT): " + ", ".join(
+                f"{item['port']}→{item['to_addr']}:{item['to_port']}/{item['proto']}"
+                for item in self._parse_forward(plan.settings.get("forward_ports"))
+            ))
         plan.commands = self._commands(plan)
         return plan
+
+    @staticmethod
+    def _parse_forward(value) -> list[dict]:
+        """Разобрать forward_ports: "8080:192.168.200.2:8080,2026:10.0.0.5[:22][:udp]"."""
+        if not value:
+            return []
+        if isinstance(value, str):
+            items = [part.strip() for part in value.split(",") if part.strip()]
+        else:
+            items = list(value)
+        result = []
+        for item in items:
+            if isinstance(item, dict):
+                result.append(item)
+                continue
+            parts = str(item).split(":")
+            if len(parts) < 2:
+                continue
+            try:
+                port = int(parts[0])
+                to_addr = parts[1]
+                to_port = int(parts[2]) if len(parts) > 2 and parts[2] else port
+            except ValueError:
+                continue
+            proto = parts[3] if len(parts) > 3 and parts[3] in ("tcp", "udp") else "tcp"
+            if not 0 < port < 65536 or not 0 < to_port < 65536 or not to_addr:
+                continue
+            result.append({"port": port, "to_addr": to_addr, "to_port": to_port, "proto": proto})
+        return result
 
     def _commands(self, plan: ModulePlan) -> list[CommandAction]:
         if plan.has_blockers():
@@ -131,6 +166,26 @@ class NatModule(BaseModule):
                     ["firewall-cmd", "--permanent", "--zone", zone, "--add-masquerade"],
                     rollback_argv=["firewall-cmd", "--permanent", "--zone", zone, "--remove-masquerade"],
                 ))
+            for item in self._parse_forward(plan.settings.get("forward_ports")):
+                spec = (f"port={item['port']}:proto={item['proto']}:"
+                        f"toport={item['to_port']}:toaddr={item['to_addr']}")
+                runtime = run(["firewall-cmd", "--zone", zone, f"--query-forward-port={spec}"], timeout=10)
+                if runtime.returncode != 0:
+                    commands.append(CommandAction(
+                        f"проброс {item['port']}→{item['to_addr']}:{item['to_port']}/{item['proto']}",
+                        ["firewall-cmd", "--zone", zone, f"--add-forward-port={spec}"],
+                        rollback_argv=["firewall-cmd", "--zone", zone, f"--remove-forward-port={spec}"],
+                    ))
+                permanent = run(["firewall-cmd", "--permanent", "--zone", zone,
+                                f"--query-forward-port={spec}"], timeout=10)
+                if permanent.returncode != 0:
+                    commands.append(CommandAction(
+                        f"сохранить проброс {item['port']}→{item['to_addr']}:{item['to_port']}",
+                        ["firewall-cmd", "--permanent", "--zone", zone,
+                         f"--add-forward-port={spec}"],
+                        rollback_argv=["firewall-cmd", "--permanent", "--zone", zone,
+                                       f"--remove-forward-port={spec}"],
+                    ))
         else:
             commands += [
                 CommandAction("перечитать systemd-юниты", ["systemctl", "daemon-reload"],
@@ -157,7 +212,18 @@ class NatModule(BaseModule):
                      "    type nat hook postrouting priority srcnat; policy accept;"]
             for network in s["networks"]:
                 lines.append(f"    ip saddr {network} masquerade")
-            lines += ["  }", "}"]
+            lines += ["  }"]
+            forwards = self._parse_forward(s.get("forward_ports"))
+            if forwards:
+                lines += ["  chain prerouting {",
+                          "    type nat hook prerouting priority dstnat; policy accept;"]
+                for item in forwards:
+                    lines.append(
+                        f"    {item['proto']} dport {item['port']} dnat to "
+                        f"{item['to_addr']}:{item['to_port']}"
+                    )
+                lines += ["  }"]
+            lines += ["}"]
             files.append(FileChange(path=NFT, content="\n".join(lines) + "\n",
                                     reason="правила masquerade"))
             if s.get("systemd_nat"):
@@ -178,6 +244,10 @@ class NatModule(BaseModule):
                 files.append(FileChange(path=UNIT, content=unit, mode=0o644,
                                         reason="автозагрузка NAT через systemd"))
         return files
+
+    def reconfigure(self, plan: ModulePlan) -> list[FileChange]:
+        plan.commands = self._commands(plan)
+        return self.render(plan)
 
     def validate_static(self, files: list[FileChange]):
         from modules.base import CheckResult
@@ -217,8 +287,24 @@ class NatModule(BaseModule):
                 f"runtime={'да' if runtime.returncode == 0 else 'нет'}, "
                 f"permanent={'да' if permanent.returncode == 0 else 'нет'}",
             ))
+            for item in self._parse_forward(plan.settings.get("forward_ports")):
+                spec = (f"port={item['port']}:proto={item['proto']}:"
+                        f"toport={item['to_port']}:toaddr={item['to_addr']}")
+                query = run(["firewall-cmd", "--zone", zone,
+                             f"--query-forward-port={spec}"], timeout=10)
+                results.append(CheckResult(
+                    f"проброс {item['port']}→{item['to_addr']}:{item['to_port']}",
+                    query.returncode == 0, spec))
         elif self.tool("nft"):
             out = run(["nft", "list", "table", "inet", "ulim_nat"], timeout=10)
             results.append(CheckResult("таблица ulim_nat", out.returncode == 0,
                                        out.stderr.strip()[:200]))
+            forwards = self._parse_forward(plan.settings.get("forward_ports")) if plan else []
+            if forwards:
+                text = out.stdout or ""
+                missing = [item for item in forwards
+                           if f"dnat to {item['to_addr']}:{item['to_port']}" not in text]
+                results.append(CheckResult("dnat-правила", not missing,
+                                           "все на месте" if not missing
+                                           else f"нет: {len(missing)}"))
         return results

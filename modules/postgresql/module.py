@@ -63,9 +63,17 @@ class PostgresqlModule(BaseModule):
         data = Path("/var/lib/pgsql/data")
         if not (data / "PG_VERSION").exists():
             if Path("/etc/init.d/postgresql").exists():
+                # init-скрипт ALT спрашивает пароль суперпользователя (нужен
+                # терминал) и требует пустой каталог: делаем то же явно и
+                # неинтерактивно. Каталог без PG_VERSION - не кластер.
+                plan.commands.append(CommandAction(
+                    "очистить неинициализированный каталог данных",
+                    ["sh", "-c", f"[ -f {data}/PG_VERSION ] || find {data} -mindepth 1 -delete"],
+                ))
                 plan.commands.append(CommandAction(
                     "инициализация кластера PostgreSQL",
-                    ["/etc/init.d/postgresql", "initdb"],
+                    ["su", "postgres", "-s", "/bin/sh", "-c",
+                     f"initdb -D {data} --auth-local=trust --auth-host=md5"],
                 ))
             elif self.tool("postgresql-setup"):
                 plan.commands.append(CommandAction(

@@ -72,6 +72,8 @@ class CaModule(BaseModule):
                 "Для ГОСТ: apt-get install openssl-gost-engine"
             )
         plan.notes.append(f"Алгоритм выпуска: {algorithm}")
+        # ГОСТ-ключ читается openssl только с включённым движком
+        eng = ["-engine", "gost"] if algorithm == "gost2012_256" else []
         san = str(s.get("san") or "")
         days = str(s.get("days") or 30)
         subject = f"/CN={s.get('common_name')}"
@@ -83,7 +85,7 @@ class CaModule(BaseModule):
             ),
             CommandAction(
                 "создать самоподписанный сертификат CA",
-                ["openssl", "req", "-x509", "-new", "-key", ca_key, "-days", "3650",
+                ["openssl", "req", *eng, "-x509", "-new", "-key", ca_key, "-days", "3650",
                  "-subj", subject, "-out", ca_crt],
                 check_argv=["test", "-f", ca_crt],
             ),
@@ -93,13 +95,13 @@ class CaModule(BaseModule):
             ),
             CommandAction(
                 "запрос на сертификат сервера",
-                ["openssl", "req", "-new", "-key", srv_key, "-subj", subject,
+                ["openssl", "req", *eng, "-new", "-key", srv_key, "-subj", subject,
                  "-out", srv_csr],
                 check_argv=["test", "-f", srv_csr],
             ),
             CommandAction(
                 "выпустить сертификат сервера",
-                ["openssl", "x509", "-req", "-in", srv_csr, "-CA", ca_crt,
+                ["openssl", "x509", *eng, "-req", "-in", srv_csr, "-CA", ca_crt,
                  "-CAkey", ca_key, "-CAcreateserial", "-days", days,
                  "-copy_extensions", "copyall",
                  *(["-extfile", f"{base}/san.ext"] if san else []),

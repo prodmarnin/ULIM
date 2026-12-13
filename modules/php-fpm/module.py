@@ -33,7 +33,7 @@ def pool_dir() -> str:
     В ALT /etc/php-fpm.d может существовать, но не входить в include -
     пул оттуда не загружается, и порт 9000 не слушается.
     """
-    for pattern in ("/etc/php-fpm.conf", "/etc/php/*/fpm/php-fpm.conf",
+    for pattern in ("/etc/php-fpm.conf", "/etc/fpm*/php-fpm.conf", "/etc/php/*/fpm/php-fpm.conf",
                     "/etc/php-fpm/php-fpm.conf"):
         for path in glob.glob(pattern):
             try:

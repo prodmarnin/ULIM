@@ -215,6 +215,9 @@ def _apply_settings(changesets: list[ChangeSet], pairs: list[str] | None) -> Non
             found = True
             cs.plan.settings[key] = _coerce(value)
             cs.files = cs.module.reconfigure(cs.plan)
+            # reconfigure у части модулей не обновляет plan.files, а
+            # prepare_apply отдаёт именно plan.files: синхронизируем здесь.
+            cs.plan.files = cs.files
             cs.commands = cs.plan.commands
         if not found:
             raise SystemExit(f"--set: модуль {module_id!r} не выбран")

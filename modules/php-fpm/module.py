@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import glob
+from pathlib import Path
 import pwd
 
 from modules.base import BaseModule, CheckResult, FileChange, ModulePlan

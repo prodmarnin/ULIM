@@ -67,7 +67,7 @@ class UsersModule(BaseModule):
 
     def prepare_apply(self, plan: ModulePlan) -> list[FileChange]:
         shell = str(plan.settings.get("shell") or "/bin/bash")
-        plan.commands = []
+        plan.commands.clear()
         for account in parse_accounts(plan.settings):
             name = account["name"]
             argv = ["useradd", "-m", "-s", shell]

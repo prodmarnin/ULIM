@@ -116,7 +116,7 @@ class CaModule(BaseModule):
             plan.files = [FileChange(path=f"{base}/san.ext",
                                      content="subjectAltName=" + san.replace(",", ",") + "\n",
                                      reason="SAN серверного сертификата")]
-        plan.commands = commands
+        plan.commands[:] = commands
         return plan.files
 
     def health(self, plan: ModulePlan | None = None) -> list[CheckResult]:

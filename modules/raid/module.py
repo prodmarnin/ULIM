@@ -193,7 +193,7 @@ class RaidModule(BaseModule):
                            reason=f"автомонтирование {MD_DEV} в {mountpoint}")]
 
     def reconfigure(self, plan: ModulePlan) -> list:
-        plan.commands = self._commands(plan)
+        plan.commands[:] = self._commands(plan)
         files = self.render(plan)
         plan.files = files
         return files

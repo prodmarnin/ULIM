@@ -83,13 +83,13 @@ WantedBy=multi-user.target
         ]
 
     def reconfigure(self, plan: ModulePlan) -> list[FileChange]:
-        plan.commands = self._commands(plan)
+        plan.commands[:] = self._commands(plan)
         files = self.render(plan)
         plan.files = files
         return files
 
     def prepare_apply(self, plan: ModulePlan) -> list[FileChange]:
-        plan.commands = self._commands(plan)
+        plan.commands[:] = self._commands(plan)
         plan.service_actions = ["enable", "restart"]
         return self.render(plan)
 

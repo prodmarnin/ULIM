@@ -34,7 +34,7 @@ class YandexBrowserModule(BaseModule):
 
     def prepare_apply(self, plan: ModulePlan) -> list:
         source = str(plan.settings.get("rpm") or "").strip()
-        plan.commands = []
+        plan.commands.clear()
         if not source:
             return []
         if source.startswith(("http://", "https://")):

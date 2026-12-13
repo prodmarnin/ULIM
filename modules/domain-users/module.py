@@ -55,7 +55,7 @@ class DomainUsersModule(BaseModule):
         return parse_csv(read_text(path))
 
     def prepare_apply(self, plan: ModulePlan) -> list:
-        plan.commands = []
+        plan.commands.clear()
         rows = self._rows(plan)
         if not rows:
             plan.warnings.append("CSV не найден или пуст: импорт не выполняется")

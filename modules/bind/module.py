@@ -257,12 +257,24 @@ class BindModule(BaseModule):
             conf = self.host(self.named_conf)
             include = f'include "{self.zone_conf}";'
             current = read_text(conf)
-            if include not in current:
-                files.append(FileChange(
-                    path=conf,
-                    content=current.rstrip("\n") + f"\n\n// ULIM: зоны\n{include}\n",
-                    reason="подключение зоны ULIM в named.conf",
-                ))
+            updated = current
+            reasons = []
+            if include not in updated:
+                updated = updated.rstrip("\n") + f"\n\n// ULIM: зоны\n{include}\n"
+                reasons.append("подключение зоны ULIM")
+            address = str(s.get("address") or "")
+            if address and "listen-on" not in updated and "options {" in updated:
+                # named по умолчанию слушает только 127.0.0.1: без этого
+                # клиенты сети не получат ответ.
+                updated = updated.replace(
+                    "options {",
+                    f"options {{\n\tlisten-on port 53 {{ 127.0.0.1; {address}; }};",
+                    1,
+                )
+                reasons.append(f"listen-on {address}")
+            if updated != current:
+                files.append(FileChange(path=conf, content=updated,
+                                        reason="named.conf: " + ", ".join(reasons)))
         return files
 
     def validate_static(self, files: list[FileChange]) -> list[CheckResult]:
@@ -299,4 +311,6 @@ class BindModule(BaseModule):
             # Сама зона может не иметь A-записи: проверяем ns1.<зона>.
             zone = plan.settings.get("zone", "lan")
             results.append(validator.dns("127.0.0.1", f"ns1.{zone}"))
+            if plan.settings.get("address"):
+                results.append(validator.dns(plan.settings["address"], f"ns1.{zone}"))
         return results

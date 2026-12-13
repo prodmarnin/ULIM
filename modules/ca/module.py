@@ -39,6 +39,10 @@ class CaModule(BaseModule):
         plan.notes.append("ГОСТ используется, если openssl находит движок gost; иначе RSA")
         return plan
 
+    def render(self, plan: ModulePlan) -> list:
+        """Конфигов нет: всё выполняется командами в prepare_apply."""
+        return []
+
     def _engine_available(self) -> bool:
         if not self.tool("openssl"):
             return False

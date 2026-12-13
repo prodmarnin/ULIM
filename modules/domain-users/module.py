@@ -48,6 +48,10 @@ class DomainUsersModule(BaseModule):
         )
         return plan
 
+    def render(self, plan: ModulePlan) -> list:
+        """Конфигов нет: всё выполняется командами в prepare_apply."""
+        return []
+
     def _rows(self, plan: ModulePlan) -> list[dict]:
         path = str(plan.settings.get("csv") or "")
         if not path or not Path(path).is_file():

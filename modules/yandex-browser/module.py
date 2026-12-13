@@ -32,6 +32,10 @@ class YandexBrowserModule(BaseModule):
         )
         return plan
 
+    def render(self, plan: ModulePlan) -> list:
+        """Конфигов нет: всё выполняется командами в prepare_apply."""
+        return []
+
     def prepare_apply(self, plan: ModulePlan) -> list:
         source = str(plan.settings.get("rpm") or "").strip()
         plan.commands.clear()

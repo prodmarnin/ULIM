@@ -249,6 +249,8 @@ CONF=/etc/wireguard/{iface}.conf
 case "$1" in
 up)
     ip link show {iface} >/dev/null 2>&1 || ip link add {iface} type wireguard
+    # старые адреса снимаются: иначе после смены подсети остаётся прежний
+    ip addr flush dev {iface} scope global 2>/dev/null || true
     # Address - расширение wg-quick: wg setconf его не понимает
     grep -v '^Address' "$CONF" | wg setconf {iface} /dev/stdin
     for addr in $(sed -n 's/^Address *= *//p' "$CONF"); do

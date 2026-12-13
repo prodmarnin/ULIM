@@ -17,14 +17,41 @@ def unit_name(mountpoint: str) -> str:
 
 
 def _detect_server(view) -> str:  # noqa: ANN001
-    """NFS-сервер среди ARP-соседей: первый узел, у которого открыт 2049."""
+    """NFS-сервер среди ARP-соседей: первый узел, у которого открыт 2049.
+
+    ARP-таблица быстро пустеет: если соседей нет, будим подключённые
+    подсети (/24 и меньше) широковещательным ping и читаем таблицу заново.
+    """
+    import ipaddress
     import socket
-    for neighbour in getattr(view.snapshot, "neighbours", []):
+
+    from core.network_discovery import parse_neigh_json
+    from core.system import run
+
+    def probe(address: str) -> bool:
         try:
-            with socket.create_connection((neighbour.address, 2049), timeout=0.4):
-                return neighbour.address
+            with socket.create_connection((address, 2049), timeout=0.4):
+                return True
         except OSError:
-            continue
+            return False
+
+    for neighbour in getattr(view.snapshot, "neighbours", []):
+        if probe(neighbour.address):
+            return neighbour.address
+
+    woken = False
+    for iface in getattr(view.snapshot, "interfaces", {}).values():
+        for addr in iface.ips:
+            if addr.family != 4 or addr.scope != "global" or addr.prefix > 24:
+                continue
+            network = ipaddress.ip_network(addr.cidr, strict=False)
+            run(["ping", "-c", "1", "-W", "1", "-b", str(network.broadcast_address)], timeout=3)
+            woken = True
+    if woken:
+        out = run(["ip", "-j", "neigh"], timeout=10)
+        for neighbour in parse_neigh_json(out.stdout or "[]"):
+            if probe(neighbour.address):
+                return neighbour.address
     return ""
 
 

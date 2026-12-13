@@ -106,6 +106,27 @@ class RaidDeviceTest(unittest.TestCase):
         self.assertEqual(MD_DEV, "/dev/md0")
 
 
+class WireguardUpScriptTest(unittest.TestCase):
+    def test_up_script_flushes_old_addresses(self):
+        from modules.wireguard.module import WireguardModule
+
+        files = WireguardModule._own_unit("ulim0")
+        script = next(f for f in files if f.path.endswith("-up.sh"))
+        self.assertIn("ip addr flush", script.content)
+
+
+class NfsClientDetectWithNeighbourTest(unittest.TestCase):
+    def test_neighbour_with_open_port_is_selected(self):
+        snapshot = make_snapshot(
+            interfaces={"eth0": lan_iface("eth0", "192.168.10.10")},
+            neighbours=[Neighbour(address="192.168.10.5", dev="eth0")],
+        )
+        with patch("socket.create_connection") as conn:
+            conn.return_value.__enter__.return_value = object()
+            plan = nfs_client.NfsClientModule().analyze(make_view(snapshot))
+        self.assertEqual(plan.settings["server"], "192.168.10.5")
+
+
 class PackagingUpdateTest(unittest.TestCase):
     def test_update_runs_once_before_install(self):
         apt = next(m for m in MANAGERS if m.id == "apt")

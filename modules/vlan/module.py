@@ -128,7 +128,7 @@ WantedBy=multi-user.target
         for vid in parse_ids(plan.settings.get("ids", "")):
             iface = f"{parent}.{vid}"
             out = self.run(["ip", "-d", "link", "show", iface])
-            ok = out.returncode == 0 and f"vlan id {vid}" in out.stdout
+            ok = out.returncode == 0 and "vlan" in out.stdout.lower() and f"id {vid}" in out.stdout
             results.append(CheckResult(f"VLAN {vid} на {parent}", ok,
                                        f"{iface}" if ok else out.stderr.strip()))
         return results

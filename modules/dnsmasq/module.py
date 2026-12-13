@@ -50,15 +50,18 @@ class DnsmasqModule(BaseModule):
             for cand in candidates
         }
 
-        def rank(cand) -> tuple[int, int]:
+        primary = view.snapshot.primary_interface()
+        default_name = primary.name if primary else ""
+
+        def rank(cand) -> tuple[int, int, int]:
             try:
                 cidr = next(a.cidr for a in cand.ipv4() if a.scope == "global")
                 size = ipaddress.ip_network(cidr, strict=False).num_addresses
             except (StopIteration, ValueError):
                 size = 0
-            # DHCP обслуживает клиентов: сначала там, где есть соседи,
-            # при равенстве — самая большая подсеть (LAN, а не /28 в ISP).
-            return (counts[cand.name], size)
+            # DHCP обслуживает клиентов: интерфейс с маршрутом по умолчанию
+            # (в сторону провайдера) не LAN; затем соседи и размер подсети.
+            return (0 if cand.name == default_name else 1, counts[cand.name], size)
 
         iface = max(candidates, key=rank)
         if counts[iface.name]:

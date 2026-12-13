@@ -47,8 +47,11 @@ def pool_dir() -> str:
                     continue
                 _, _, value = stripped.partition("=")
                 for hit in glob.glob(value.strip()):
-                    if Path(hit).is_dir():
-                        return hit
+                    # include обычно указывает на *.conf: берём каталог
+                    path = Path(hit)
+                    directory = path if path.is_dir() else path.parent
+                    if directory.is_dir():
+                        return str(directory)
     for pattern in ("/etc/php-fpm.d", "/etc/fpm*/php-fpm.d", "/etc/php/*/fpm/pool.d"):
         matches = glob.glob(pattern)
         if matches:

@@ -131,6 +131,10 @@ class CaModule(BaseModule):
         results = []
         out = self.run(["openssl", "verify", "-CAfile", f"{base}/ca.crt", f"{base}/server.crt"],
                        timeout=10)
+        if out.returncode != 0 and self._engine_available():
+            # ГОСТ-подпись проверяется только с включённым движком
+            out = self.run(["openssl", "verify", "-engine", "gost",
+                            "-CAfile", f"{base}/ca.crt", f"{base}/server.crt"], timeout=10)
         results.append(CheckResult("сертификат сервера подписан CA", out.returncode == 0,
                                    (out.stdout + out.stderr).strip()[:300]))
         trust = self.run(["test", "-f", f"{ANCHOR_DIR}/ulim-ca.crt"])

@@ -72,8 +72,9 @@ class CaModule(BaseModule):
                 "Для ГОСТ: apt-get install openssl-gost-engine"
             )
         plan.notes.append(f"Алгоритм выпуска: {algorithm}")
-        # ГОСТ-ключ читается openssl только с включённым движком
-        eng = ["-engine", "gost"] if algorithm == "gost2012_256" else []
+        # ГОСТ-ключ читается openssl только с включённым движком,
+        # а подпись требует явного дайджеста ГОСТ 2012-256
+        eng = ["-engine", "gost", "-md_gost12_256"] if algorithm == "gost2012_256" else []
         san = str(s.get("san") or "")
         days = str(s.get("days") or 30)
         subject = f"/CN={s.get('common_name')}"

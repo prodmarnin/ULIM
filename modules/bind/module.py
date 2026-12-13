@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import datetime
 import ipaddress
+import re
 import tempfile
 from pathlib import Path
 
@@ -262,19 +263,33 @@ class BindModule(BaseModule):
             if include not in updated:
                 updated = updated.rstrip("\n") + f"\n\n// ULIM: зоны\n{include}\n"
                 reasons.append("подключение зоны ULIM")
-            address = str(s.get("address") or "")
-            if address and "listen-on" not in updated and "options {" in updated:
-                # named по умолчанию слушает только 127.0.0.1: без этого
-                # клиенты сети не получат ответ.
-                updated = updated.replace(
-                    "options {",
-                    f"options {{\n\tlisten-on port 53 {{ 127.0.0.1; {address}; }};",
-                    1,
-                )
-                reasons.append(f"listen-on {address}")
             if updated != current:
                 files.append(FileChange(path=conf, content=updated,
                                         reason="named.conf: " + ", ".join(reasons)))
+        address = str(s.get("address") or "")
+        if address:
+            # named по умолчанию слушает только 127.0.0.1. В ALT listen-on
+            # лежит в options.conf (include из named.conf), в других
+            # дистрибутивах - в самом named.conf: правим там, где он есть.
+            candidates = [self.host("/etc/options.conf")] if self.prefix else []
+            candidates.append(self.host(self.named_conf) if self.named_conf else "")
+            for path in candidates:
+                if not path or not Path(path).is_file():
+                    continue
+                text = read_text(path)
+                match = re.search(r"listen-on\s*\{([^}]*)\};", text)
+                if not match:
+                    continue
+                if address in match.group(1):
+                    break
+                updated = re.sub(
+                    r"listen-on\s*\{([^}]*)\};",
+                    lambda m: f"listen-on {{ {m.group(1).strip()} {address}; }};",
+                    text, count=1,
+                )
+                files.append(FileChange(path=path, content=updated,
+                                        reason=f"listen-on {address}"))
+                break
         return files
 
     def validate_static(self, files: list[FileChange]) -> list[CheckResult]:

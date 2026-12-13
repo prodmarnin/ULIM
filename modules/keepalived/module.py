@@ -138,6 +138,12 @@ class KeepalivedModule(BaseModule):
     }}
 }}"""
         original = read_text(CONFIG)
+        # пакет ALT кладёт vrrp_garp_interval 0 / vrrp_gna_interval 0 -
+        # keepalived новых версий их не принимает и не стартует.
+        original = "\n".join(
+            line for line in original.splitlines()
+            if not re.match(r"\s*vrrp_(garp|gna)_interval\s+0\s*$", line)
+        ) + "\n"
         if s.get("foreign_ifaces"):
             original = comment_dead_instances(original, set(s["foreign_ifaces"]))
         content = merge_managed_block(original, self.id, block)

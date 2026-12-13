@@ -57,6 +57,23 @@ class PostgresqlModule(BaseModule):
     def validate_static(self, files: list) -> list[CheckResult]:
         return [CheckResult("конфиг PostgreSQL", None, "чужой конфиг не проверяем: проверка службы в health")]
 
+    def prepare_apply(self, plan: ModulePlan) -> list[FileChange]:
+        # каталог данных появляется только после установки пакета:
+        # проверку и initdb переносим из analyze сюда.
+        data = Path("/var/lib/pgsql/data")
+        if not (data / "PG_VERSION").exists():
+            if Path("/etc/init.d/postgresql").exists():
+                plan.commands.append(CommandAction(
+                    "инициализация кластера PostgreSQL",
+                    ["/etc/init.d/postgresql", "initdb"],
+                ))
+            elif self.tool("postgresql-setup"):
+                plan.commands.append(CommandAction(
+                    "инициализация кластера PostgreSQL",
+                    ["postgresql-setup", "--initdb"],
+                ))
+        return super().prepare_apply(plan)
+
     def health(self, plan: ModulePlan | None = None) -> list[CheckResult]:
         from core.validation_engine import ValidationEngine
 

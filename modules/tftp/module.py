@@ -27,6 +27,12 @@ class TftpModule(BaseModule):
         # Debian: tftpd-hpa, Fedora: tftp.socket, ALT: tftp (см. systemd-юниты)
         self.service = self.detect_service("tftpd-hpa", "tftp.socket", "tftp")
 
+    def prepare_apply(self, plan: ModulePlan) -> list[FileChange]:
+        # пакет только что установлен: реальный юнит ALT (tftp.socket/tftp)
+        # мог не существовать в момент __init__.
+        self.service = self.detect_service("tftpd-hpa", "tftp.socket", "tftp")
+        return super().prepare_apply(plan)
+
     def _root(self) -> str:
         from core.system import is_debian_family
 

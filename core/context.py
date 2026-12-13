@@ -6,11 +6,14 @@ from __future__ import annotations
 
 from core.module_manager import ModuleManager
 from core.network_discovery import NetworkDiscovery, Snapshot
+from core.network_override import apply_overrides, load_overrides, override_path
 from core.topology import Topology, TopologyEngine, TopologyView
 
 
 def load_context() -> tuple[Snapshot, Topology, ModuleManager, TopologyView]:
     snapshot = NetworkDiscovery().snapshot()
+    # заданная пользователем сеть важнее обнаруженной: модули видят её
+    apply_overrides(snapshot, load_overrides(override_path()))
     topology = TopologyEngine().build(snapshot)
     modules = ModuleManager()
     modules.discover()

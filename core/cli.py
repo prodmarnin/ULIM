@@ -507,6 +507,49 @@ def cmd_logs(args) -> int:
     return 0
 
 
+def cmd_network(args) -> int:
+    from core.network_override import (
+        load_overrides, normalize_cidr, override_path, save_overrides,
+    )
+
+    path = override_path()
+    overrides = load_overrides(path)
+    action = getattr(args, "network_cmd", None)
+    if action == "set":
+        for pair in args.pairs:
+            iface, _, cidr = pair.partition("=")
+            if not iface or not cidr:
+                print(f"неверный формат {pair!r}: нужно ИНТЕРФЕЙС=АДРЕС/МАСКА")
+                return 2
+            try:
+                overrides[iface] = normalize_cidr(cidr)
+            except ValueError as exc:
+                print(f"{pair}: {exc}")
+                return 2
+        save_overrides(path, overrides)
+    elif action == "clear":
+        if args.iface:
+            overrides.pop(args.iface, None)
+        else:
+            overrides.clear()
+        save_overrides(path, overrides)
+
+    snapshot, _topology, _modules, _view = load_context()
+    print(f"Заданная сеть: {path}")
+    if not overrides:
+        print("  (не задана: используется обнаруженная)")
+    for iface_name, cidr in sorted(overrides.items()):
+        print(f"  {iface_name:12} {cidr}  [задано]")
+    print("Действующие IPv4-адреса после наложения:")
+    for iface in sorted(snapshot.interfaces.values(), key=lambda item: item.name):
+        for addr in iface.ipv4():
+            if addr.scope != "global":
+                continue
+            mark = " [задано]" if iface.name in overrides else ""
+            print(f"  {iface.name:12} {addr.cidr}{mark}")
+    return 0
+
+
 # ------------------------------------------------------------------ разбор
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -592,6 +635,15 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("logs", help="последний лог")
     p.add_argument("-n", "--lines", type=int, default=30)
     p.set_defaults(func=cmd_logs)
+
+    p = sub.add_parser("network", help="задать сеть: топология поверх обнаруженной")
+    net_sub = p.add_subparsers(dest="network_cmd")
+    net_sub.add_parser("show", help="текущая и заданная сеть")
+    np_ = net_sub.add_parser("set", help="задать адрес интерфейса: ИНТЕРФЕЙС=АДРЕС/МАСКА")
+    np_.add_argument("pairs", nargs="+", metavar="IFACE=CIDR")
+    np_ = net_sub.add_parser("clear", help="сбросить заданную сеть (всю или интерфейс)")
+    np_.add_argument("iface", nargs="?", help="только этот интерфейс")
+    p.set_defaults(func=cmd_network)
 
     p = sub.add_parser("tui", help="полноэкранный интерфейс")
     p.set_defaults(func=cmd_tui)

@@ -32,6 +32,7 @@ from ui.configuration_view import draw_configure, draw_deployment_result
 from ui.dashboard import draw_dashboard
 from ui.fleet_view import draw_fleet_menu
 from ui.module_menu import draw_module_menu
+from ui.network_view import draw_network_view
 from ui.proxmox_view import draw_proxmox_view
 from ui.discovery_view import draw_discovery_view
 from ui.topology_view import draw_topology
@@ -52,6 +53,7 @@ from ui.widgets import (
 MENU_ITEMS = [
     ("▣", "Обзор системы", "интерфейсы, адреса, шлюзы, статусы модулей"),
     ("◈", "Сетевая топология", "обнаруженные объекты сети и конфликты"),
+    ("⌘", "Задать сеть", "топология поверх обнаруженной: адреса интерфейсов"),
     ("⇄", "Узлы стенда (SSH)", "инвентарь узлов, обнаружение, deploy"),
     ("⚙", "Управление компонентами", "статусы модулей, конфиги, службы"),
     ("⇩", "Установка компонентов", "пакеты и зависимости (pkg)"),
@@ -65,7 +67,7 @@ MENU_ITEMS = [
 ]
 
 # заголовки групп перед пунктом с указанным индексом
-MENU_GROUPS = {0: "ОБЗОР", 3: "КОМПОНЕНТЫ", 6: "ОБСЛУЖИВАНИЕ"}
+MENU_GROUPS = {0: "ОБЗОР", 4: "КОМПОНЕНТЫ", 7: "ОБСЛУЖИВАНИЕ"}
 
 
 class App:
@@ -275,28 +277,31 @@ class App:
         elif choice == 1:
             draw_topology(self.win, self.topology)
         elif choice == 2:
+            if draw_network_view(self.win, self.snapshot, self.project_root):
+                message(self.win, "Сеть сохранена: модули увидят её при следующем плане")
+        elif choice == 3:
             draw_fleet_menu(
                 self.win, self.modules.all(), self.dry_run,
                 self.inventory, self.project_root,
             )
-        elif choice in (3, 4, 5):
+        elif choice in (4, 5, 6):
             self.modules_flow(MENU_ITEMS[choice][1])
-        elif choice == 6:
-            self.services_flow()
         elif choice == 7:
-            self.validate_flow()
+            self.services_flow()
         elif choice == 8:
-            self.logs_flow()
+            self.validate_flow()
         elif choice == 9:
-            self.settings_flow()
+            self.logs_flow()
         elif choice == 10:
+            self.settings_flow()
+        elif choice == 11:
             result = draw_proxmox_view(
                 self.win, self.modules.all(), self.dry_run,
                 self.inventory, self.project_root,
             )
             if result is not None:
                 self.proxmox_result = result
-        elif choice == 11:
+        elif choice == 12:
             scan, virtual_machines, proxmox = draw_discovery_view(
                 self.win, self.snapshot, self.inventory,
             )

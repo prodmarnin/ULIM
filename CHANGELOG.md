@@ -3,6 +3,18 @@
 Формат: [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии по [SemVer](https://semver.org/lang/ru/).
 
+## [0.3.2.EXP] - 2026-12-13
+
+Экспериментальная версия: «Задать сеть» в TUI и CLI.
+
+### Добавлено
+
+- `ulim network show|set|clear` и экран «Задать сеть» в TUI: пользовательская
+  топология (адреса интерфейсов) хранится в `conf/network.json` и
+  накладывается на снимок до построения топологии — все модули подстраиваются
+  под заданную сеть.
+- `core/network_override.py`, тесты `tests/test_network_override.py`.
+
 ## [Не выпущено]
 
 ### Исправлено

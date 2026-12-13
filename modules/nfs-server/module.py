@@ -56,6 +56,18 @@ class NfsServerModule(BaseModule):
         plan.service_actions = ["enable", "restart"]
         return plan
 
+    def reconfigure(self, plan: ModulePlan) -> list[FileChange]:
+        """--set nfs-server:share=/raid/nfs: команды должны следовать каталогу."""
+        share = plan.settings.get("share") or SHARE_DIR
+        plan.settings["share"] = share
+        plan.commands = [
+            CommandAction(f"создать каталог {share}", ["mkdir", "-p", share]),
+            CommandAction("применить экспорт", ["exportfs", "-ra"], rollback_argv=["exportfs", "-ra"]),
+        ]
+        files = self.render(plan)
+        plan.files = files
+        return files
+
     def render(self, plan: ModulePlan) -> list[FileChange]:
         s = plan.settings
         if "share" not in s:
@@ -79,11 +91,12 @@ class NfsServerModule(BaseModule):
 
         validator = ValidationEngine()
         results = [validator.service("nfs-server")]
+        share = (plan.settings.get("share") if plan else None) or SHARE_DIR
         if self.tool("exportfs"):
             out = self.run(["exportfs", "-s"])
             results.append(CheckResult(
                 "экспорт активен",
-                SHARE_DIR in out.stdout,
+                share in out.stdout,
                 out.stdout.strip()[:300] or out.stderr.strip()[:300],
             ))
         results.append(validator.tcp_port(2049))

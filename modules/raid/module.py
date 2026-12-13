@@ -18,7 +18,7 @@ from core.system import run
 from modules.base import BaseModule, CheckResult, CommandAction, ModulePlan
 from core.topology import Conflict
 
-MD_DEV = "/dev/md/ulim"
+MD_DEV = "/dev/md0"
 
 
 def free_disks() -> list[str]:

@@ -47,6 +47,7 @@ class ChronyModule(BaseModule):
         plan.settings["config_path"] = path
         plan.settings["standalone"] = standalone
         plan.settings["networks"] = networks
+        plan.settings["stratum"] = ""
         plan.notes.append(f"Конфигурация: {path} ({'отдельный файл' if standalone else 'блок в основном файле'})")
         plan.notes.append(
             "NTP для клиентов: " + (", ".join(networks) if networks else "нет локальных подсетей")
@@ -60,6 +61,9 @@ class ChronyModule(BaseModule):
         if "config_path" not in s:
             return []
         block = "\n".join(f"allow {network}" for network in s["networks"]) or "# нет локальных подсетей"
+        if s.get("stratum"):
+            # локальный сервер времени заданного стратума (ДЭ: ISP = stratum 5)
+            block = f"local stratum {s['stratum']}\n" + block
         block += "\n"
         if s["standalone"]:
             content = HEADER + block

@@ -49,15 +49,25 @@ class DnsmasqModule(BaseModule):
             cand.name: len(view.snapshot.neighbours_for(cand.name))
             for cand in candidates
         }
-        with_neighbours = [name for name, count in counts.items() if count]
-        if len(with_neighbours) == 1:
-            iface = next(cand for cand in candidates if cand.name == with_neighbours[0])
+
+        def rank(cand) -> tuple[int, int]:
+            try:
+                cidr = next(a.cidr for a in cand.ipv4() if a.scope == "global")
+                size = ipaddress.ip_network(cidr, strict=False).num_addresses
+            except (StopIteration, ValueError):
+                size = 0
+            # DHCP обслуживает клиентов: сначала там, где есть соседи,
+            # при равенстве — самая большая подсеть (LAN, а не /28 в ISP).
+            return (counts[cand.name], size)
+
+        iface = max(candidates, key=rank)
+        if counts[iface.name]:
             plan.assumptions.append(
-                f"LAN-интерфейс выбран как {iface.name}: только на нём есть ARP-соседи"
+                f"LAN-интерфейс выбран как {iface.name}: на нём {counts[iface.name]} ARP-сосед(ей)"
             )
         else:
             plan.assumptions.append(
-                f"LAN-интерфейс выбран как {iface.name} (первый UP с IPv4 без маршрута по умолчанию). "
+                f"LAN-интерфейс выбран как {iface.name} (самая большая подсеть среди UP с IPv4). "
                 "Если это не так, можно переопределить: --set dnsmasq:interface=... "
                 "--set dnsmasq:address=... --set dnsmasq:subnet=..."
             )
@@ -82,6 +92,7 @@ class DnsmasqModule(BaseModule):
         reserved = view.occupied_addresses(iface.name)
         reserved.add(address.address)
         reserved.update(view.gateways())
+        plan.settings["reserved"] = sorted(reserved)
         dhcp_range = find_free_range(network, reserved)
         if dhcp_range:
             plan.settings["dhcp_start"], plan.settings["dhcp_end"] = str(dhcp_range[0]), str(dhcp_range[1])
@@ -137,7 +148,7 @@ class DnsmasqModule(BaseModule):
             "dhcp-authoritative",
             "log-dhcp",
         ]
-        if "dhcp_start" in s:
+        if s.get("dhcp_start") and s.get("dhcp_end"):
             try:
                 netmask = str(ipaddress.ip_network(s["subnet"], strict=False).netmask)
             except ValueError:
@@ -156,6 +167,30 @@ class DnsmasqModule(BaseModule):
         else:
             lines.append("# upstream DNS не задан: используются серверы из /etc/resolv.conf")
         return [FileChange(path=CONFIG, content="\n".join(lines) + "\n", reason="DNS/DHCP конфигурация dnsmasq")]
+
+    def reconfigure(self, plan: ModulePlan) -> list[FileChange]:
+        """Пересчитать DHCP-диапазон после --set subnet/address/interface.
+
+        analyze() считает диапазон до применения --set, поэтому при смене
+        подсети старый результат недействителен: если пользователь не задал
+        dhcp_start/dhcp_end явно, диапазон ищется заново.
+        """
+        s = plan.settings
+        if not s.get("dhcp_start") and "subnet" in s:
+            try:
+                network = ipaddress.ip_network(s["subnet"], strict=False)
+            except ValueError:
+                network = None
+            if network is not None:
+                reserved = set(s.get("reserved") or [])
+                if s.get("address"):
+                    reserved.add(s["address"])
+                found = find_free_range(network, reserved)
+                if found:
+                    s["dhcp_start"], s["dhcp_end"] = str(found[0]), str(found[1])
+        files = self.render(plan)
+        plan.files = files
+        return files
 
     # -- проверки ---------------------------------------------------
     def validate_static(self, files: list[FileChange]) -> list[CheckResult]:
@@ -186,6 +221,6 @@ class DnsmasqModule(BaseModule):
             address = plan.settings["address"]
             results.append(validator.interface_addr(plan.settings["interface"], address))
             results.append(validator.dns(address, "localhost", allow_nxdomain=True))
-            if "dhcp_start" in plan.settings:
+            if plan.settings.get("dhcp_start") and plan.settings.get("dhcp_end"):
                 results.append(validator.udp_listener(67))
         return results

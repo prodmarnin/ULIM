@@ -178,11 +178,19 @@ def installed_version(name: str, manager: PackageManager | None = None) -> str:
     return ""
 
 
+_INDICES_UPDATED: set[str] = set()
+
+
 def install(names: list[str], *, dry_run: bool = False, manager: PackageManager | None = None) -> tuple[bool, str]:
     """Установить пакеты по именам. (успех, пояснение)."""
     manager = manager or detect_manager()
     if manager is None:
         return False, "менеджер пакетов не найден"
+    # Устаревший индекс (ALT-зеркала рассинхронизированы) даёт код 100:
+    # один раз за процесс обновляем список пакетов, ошибку не считаем фатальной.
+    if not dry_run and manager.update and manager.id not in _INDICES_UPDATED:
+        _INDICES_UPDATED.add(manager.id)
+        _run(list(manager.update), timeout=300)
     argv = manager.install_argv(names)
     if dry_run:
         return True, f"{DRY}: {' '.join(argv)}"

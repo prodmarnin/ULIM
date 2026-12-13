@@ -77,7 +77,13 @@ class HttpdModule(BaseModule):
         s = plan.settings
         if "port" not in s:
             return []
-        content = HEADER + f"""<VirtualHost *:{s['port']}>
+        try:
+            port = int(s.get("port", 80))
+        except (TypeError, ValueError):
+            port = 80
+        if not 1 <= port <= 65535:
+            port = 80
+        content = HEADER + f"""<VirtualHost *:{port}>
     ServerName {s['server_name']}
     DocumentRoot {s['root']}
     <Directory {s['root']}>
@@ -123,7 +129,10 @@ class HttpdModule(BaseModule):
             results.append(CheckResult("httpd -t", out.returncode == 0,
                                        (out.stdout + out.stderr).strip()[-300:]))
         results.append(validator.service(self.service or "httpd"))
-        port = (plan.settings.get("port") if plan else None) or 80
+        try:
+            port = int((plan.settings.get("port") if plan else None) or 80)
+        except (TypeError, ValueError):
+            port = 80
         results.append(validator.tcp_port(port))
         results.append(validator.http(f"http://127.0.0.1:{port}/"))
         return results

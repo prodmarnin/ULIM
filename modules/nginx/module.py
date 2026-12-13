@@ -165,9 +165,15 @@ class NginxModule(BaseModule):
                         f"{auth_block}"
                         "        try_files $uri $uri/ =404;\n"
                         "    }\n")
+        try:
+            port = int(s.get("port", 80))
+        except (TypeError, ValueError):
+            port = 80
+        if not 1 <= port <= 65535:
+            port = 80
         content = HEADER + f"""server {{
-    listen {s['port']};
-    listen [::]:{s['port']};
+    listen {port};
+    listen [::]:{port};
     server_name {server_name};
 
     root {s['root']};

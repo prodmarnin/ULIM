@@ -126,3 +126,27 @@ class CaTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InvalidSettingsTest(unittest.TestCase):
+    """Кривой --set не должен попадать в конфиги как есть."""
+
+    def test_nginx_port_is_validated(self):
+        from modules.nginx.module import NginxModule
+
+        module = NginxModule()
+        plan = module.analyze(view())
+        plan.settings["port"] = "abc"
+        files = module.render(plan)
+        content = files[0].content
+        self.assertIn("listen 80;", content)
+        self.assertNotIn("listen abc", content)
+
+    def test_chrony_stratum_is_validated(self):
+        from modules.chrony.module import ChronyModule
+
+        module = ChronyModule()
+        plan = module.analyze(view())
+        plan.settings["stratum"] = "abc"
+        files = module.render(plan)
+        self.assertNotIn("local stratum abc", files[0].content)

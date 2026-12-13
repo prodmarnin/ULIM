@@ -61,9 +61,13 @@ class ChronyModule(BaseModule):
         if "config_path" not in s:
             return []
         block = "\n".join(f"allow {network}" for network in s["networks"]) or "# нет локальных подсетей"
-        if s.get("stratum"):
+        try:
+            stratum = int(s.get("stratum") or 0)
+        except (TypeError, ValueError):
+            stratum = 0
+        if 1 <= stratum <= 15:
             # локальный сервер времени заданного стратума (ДЭ: ISP = stratum 5)
-            block = f"local stratum {s['stratum']}\n" + block
+            block = f"local stratum {stratum}\n" + block
         block += "\n"
         if s["standalone"]:
             content = HEADER + block

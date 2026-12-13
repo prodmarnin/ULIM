@@ -63,6 +63,7 @@ class HttpdModule(BaseModule):
         root = next((p for p in ("/var/www/html", "/usr/share/httpd/html", "/srv/www") if Path(p).is_dir()),
                     "/var/www/html")
         plan.settings["root"] = root
+        plan.settings.setdefault("app_dir", "")
         plan.notes.append(f"Сайт: http://{plan.settings['server_name']}/ (root {root})")
         if self.service == "apache2":
             plan.commands.append(CommandAction(
@@ -88,6 +89,18 @@ class HttpdModule(BaseModule):
 </VirtualHost>
 """
         return [FileChange(path=self.conf_path, content=content, reason="виртуальный хост Apache")]
+
+    def prepare_apply(self, plan: ModulePlan) -> list[FileChange]:
+        files = super().prepare_apply(plan)
+        app_dir = str(plan.settings.get("app_dir") or "")
+        root = str(plan.settings.get("root") or "/var/www/html")
+        if app_dir:
+            # каталог веб-приложения из Additional.iso копируется в DocumentRoot
+            plan.commands.append(CommandAction(
+                f"скопировать {app_dir} в {root}",
+                ["cp", "-a", app_dir.rstrip("/") + "/.", root],
+            ))
+        return files
 
     def validate_static(self, files: list[FileChange]) -> list[CheckResult]:
         binary = self.tool("httpd") or self.tool("apache2ctl") or self.tool("apachectl")

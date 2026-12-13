@@ -15,6 +15,25 @@
   под заданную сеть.
 - `core/network_override.py`, тесты `tests/test_network_override.py`.
 
+## [0.4.0.EXP] - 2026-12-13
+
+Экспериментальная версия: автоматизация пунктов ДЭ 09.02.06.
+
+### Добавлено
+
+- Модули: `users` (учётные записи + sudo NOPASSWD), `routes` (статические
+  маршруты с сохранением), `gre` (GRE/IP-in-IP туннель), `vlan` (802.1Q
+  подынтерфейсы), `domain-users` (импорт пользователей в Samba DC из CSV),
+  `ca` (центр сертификации openssl, ГОСТ при наличии движка),
+  `yandex-browser` (установка из rpm-репозитория Яндекса).
+- `raid`: mkfs, монтирование и строка fstab для массива.
+- `bind`: include в named.conf после установки пакета, произвольные A/PTR
+  записи (`--set bind:records=имя:адрес,...`).
+- `dnsmasq`: форвард зоны на другой DNS (`--set dnsmasq:forward_zone=...`).
+- `mariadb`: импорт дампа, создание БД и пользователя (`--set dump/database/user/password`).
+- `httpd`: копирование каталога веб-приложения (`--set httpd:app_dir=...`).
+- `sssd`: ввод машины в домен через adcli (`--set sssd:admin_password=...`).
+
 ## [Не выпущено]
 
 ### Исправлено

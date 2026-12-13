@@ -13,7 +13,8 @@ import re
 
 from pathlib import Path
 
-from modules.base import BaseModule, CheckResult, FileChange, ModulePlan, merge_managed_block, read_text
+from modules.base import (BaseModule, CheckResult, CommandAction, FileChange, ModulePlan,
+                          merge_managed_block, read_text)
 
 CONFIG = "/etc/sssd/sssd.conf"
 HEADER = "# Управляется ULIM (linux-infra-manager). Не редактировать вручную.\n"
@@ -39,6 +40,7 @@ class SssdModule(BaseModule):
         plan = ModulePlan(self.id, self.title)
         plan.settings.setdefault("domain", "")
         plan.settings.setdefault("server", "")
+        plan.settings.setdefault("admin_password", "")
         plan.warnings.append("Домен не задан: --set sssd:domain=<домен> --set sssd:server=<ip>")
         plan.notes.append("После конфига включите вход в домен вручную: authselect select sssd")
         if not plan.settings.get("domain"):
@@ -89,6 +91,33 @@ domains = {s['domain']}
         return [FileChange(path=CONFIG, content=merge_managed_block(original, self.id, block),
                            mode=0o600, reason="домен SSSD")]
 
+    JOIN_SCRIPT = "/usr/local/sbin/ulim-domain-join.sh"
+
+    def prepare_apply(self, plan: ModulePlan) -> list[FileChange]:
+        """Ввод машины в домен, если задан пароль администратора.
+
+        Пароль не попадает в argv: он в скрипте с правами 0700.
+        adcli есть в ALT/Debian/Fedora и умеет --stdin-password.
+        """
+        files = super().prepare_apply(plan)
+        s = plan.settings
+        if s.get("domain") and s.get("admin_password") and s.get("server"):
+            script = f"""#!/bin/sh
+# Управляется ULIM (linux-infra-manager). Не редактировать вручную.
+set -e
+printf '%s\\n' '{s['admin_password']}' | adcli join \
+    --domain-controller {s['server']} -U Administrator --stdin-password {s['domain']}
+"""
+            files.append(FileChange(path=self.JOIN_SCRIPT, content=script, mode=0o700,
+                                    reason="ввод в домен (adcli)"))
+            plan.commands.append(CommandAction(
+                "вступить в домен", ["sh", self.JOIN_SCRIPT],
+                check_argv=["test", "-f", "/etc/krb5.keytab"],
+            ))
+            plan.notes.append(f"Ввод в домен: adcli join через {s['server']}")
+        plan.files = files
+        return files
+
     def validate_static(self, files: list[FileChange]) -> list[CheckResult]:
         return [CheckResult("sssd.conf", None, "нет неразрушающей проверки: проверка службы в health")]
 
@@ -100,6 +129,9 @@ domains = {s['domain']}
             # без [domain/...] sssd не стартует: проверять службу бессмысленно
             return [CheckResult("служба sssd", None, "домен не настроен: служба не запускается")]
         results = [validator.service(self.service)]
+        keytab = self.run(["test", "-f", "/etc/krb5.keytab"], timeout=5)
+        results.append(CheckResult("вступление в домен (krb5.keytab)", keytab.returncode == 0,
+                                   "есть" if keytab.returncode == 0 else "нет: домен не введён"))
         if self.tool("getent") and plan and plan.settings.get("domain"):
             if not Path("/etc/krb5.keytab").exists():
                 # без вступления в домен (keytab) запрос пользователя бессмыслен:

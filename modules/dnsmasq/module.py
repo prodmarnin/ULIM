@@ -87,6 +87,9 @@ class DnsmasqModule(BaseModule):
         })
         domain = view.snapshot.system.hostname.split(".", 1)[1] if "." in view.snapshot.system.hostname else "lan"
         plan.settings["domain"] = domain
+        # форвард зоны на другой DNS (например, домен AD живёт на DC)
+        plan.settings.setdefault("forward_zone", "")
+        plan.settings.setdefault("forward_dns", "")
 
         # диапазон DHCP
         reserved = view.occupied_addresses(iface.name)
@@ -160,6 +163,8 @@ class DnsmasqModule(BaseModule):
             f"dhcp-option=option:router,{s['address']}",
             f"dhcp-option=option:dns-server,{s['address']}",
         ]
+        if s.get("forward_zone") and s.get("forward_dns"):
+            lines.append(f"server=/{s['forward_zone']}/{s['forward_dns']}")
         upstream = s.get("upstream_dns") or []
         if upstream:
             lines.append("no-resolv")

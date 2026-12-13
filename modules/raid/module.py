@@ -117,6 +117,8 @@ class RaidModule(BaseModule):
         if len(disks) < 2:
             plan.warnings.append(f"Свободных дисков меньше двух ({len(disks)}): RAID не создать")
         plan.notes.append("Свободные диски: " + (", ".join(disks) or "нет"))
+        plan.settings.setdefault("mountpoint", "/raid")
+        plan.settings.setdefault("fs", "ext4")
         plan.notes.append(f"Устройство массива: {MD_DEV}")
         plan.notes.append("Без параметров ничего не выполняется: --set raid:disks=/dev/sdb,/dev/sdc [raid:level=1]")
         plan.commands = self._commands(plan)
@@ -154,19 +156,47 @@ class RaidModule(BaseModule):
                 f"Недопустимый уровень RAID: {level!r}",
             ))
             return []
-        return [CommandAction(
+        commands = [CommandAction(
             f"создать RAID{level} из {', '.join(disks)}",
             ["mdadm", "--create", "--run", MD_DEV, "--level", level,
              "--raid-devices", str(len(disks)), *disks],
             rollback_argv=["mdadm", "--stop", MD_DEV],
         )]
+        mountpoint = str(plan.settings.get("mountpoint") or "").strip()
+        fs = str(plan.settings.get("fs") or "ext4")
+        if mountpoint:
+            # blkid: код 0 = ФС уже есть, значит форматирование пропускается
+            commands.append(CommandAction(
+                f"создать ФС {fs} на {MD_DEV}", [f"mkfs.{fs}", "-F", MD_DEV],
+                check_argv=["blkid", MD_DEV],
+            ))
+            commands.append(CommandAction(
+                f"смонтировать {MD_DEV} в {mountpoint}", ["mount", MD_DEV, mountpoint],
+                check_argv=["mountpoint", "-q", mountpoint],
+                rollback_argv=["umount", mountpoint],
+            ))
+        return commands
 
     def render(self, plan: ModulePlan) -> list:
-        return []  # изменения выполняются командами
+        """Строка fstab для автоматического монтирования массива."""
+        mountpoint = str(plan.settings.get("mountpoint") or "").strip()
+        fs = str(plan.settings.get("fs") or "ext4")
+        if not mountpoint or not plan.commands:
+            return []
+        from modules.base import FileChange, read_text
+
+        current = read_text("/etc/fstab")
+        if any(line.split()[:2] == [MD_DEV, mountpoint] for line in current.splitlines() if line.strip()):
+            return []
+        content = current.rstrip("\n") + f"\n{MD_DEV} {mountpoint} {fs} defaults 0 0\n"
+        return [FileChange(path="/etc/fstab", content=content,
+                           reason=f"автомонтирование {MD_DEV} в {mountpoint}")]
 
     def reconfigure(self, plan: ModulePlan) -> list:
         plan.commands = self._commands(plan)
-        return []
+        files = self.render(plan)
+        plan.files = files
+        return files
 
     def health(self, plan: ModulePlan | None = None) -> list[CheckResult]:
         mdstat = Path("/proc/mdstat")
@@ -178,6 +208,11 @@ class RaidModule(BaseModule):
             return [CheckResult("/proc/mdstat: массив", None, "массивов нет (RAID не настроен)")]
         results = [CheckResult("/proc/mdstat: массив", bool(arrays),
                                arrays[0] if arrays else "нет массивов")]
+        mountpoint = str(plan.settings.get("mountpoint") or "") if plan else ""
+        if mountpoint:
+            mp = self.run(["mountpoint", "-q", mountpoint], timeout=5)
+            results.append(CheckResult(f"точка монтирования {mountpoint}", mp.returncode == 0,
+                                       "смонтировано" if mp.returncode == 0 else "не смонтировано"))
         if self.tool("mdadm") and arrays:
             out = self.run(["mdadm", "--detail", MD_DEV])
             results.append(CheckResult(f"mdadm --detail {MD_DEV}", out.returncode == 0,

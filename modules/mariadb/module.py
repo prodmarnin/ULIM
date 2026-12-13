@@ -52,6 +52,11 @@ class MariadbModule(BaseModule):
             v4 = [a for a in candidates[0].ipv4() if a.scope == "global"]
             address = v4[0].address if v4 else ""
         plan.settings["bind_address"] = address or "127.0.0.1"
+        # файлы из Additional.iso (экзамен): дамп, имя БД, пользователь
+        plan.settings.setdefault("dump", "")
+        plan.settings.setdefault("database", "")
+        plan.settings.setdefault("user", "")
+        plan.settings.setdefault("password", "")
         plan.settings["config_path"] = conf_path()
         plan.notes.append(f"Конфигурация: {plan.settings['config_path']}")
         plan.notes.append(f"Слушает {plan.settings['bind_address']}:3306")
@@ -59,6 +64,44 @@ class MariadbModule(BaseModule):
             plan.warnings.append("БД доступна из сети: ограничьте пользователей конкретными хостами")
         plan.service_actions = ["enable", "restart"]
         return plan
+
+    def prepare_apply(self, plan: ModulePlan) -> list[FileChange]:
+        """Импорт дампа и создание пользователя БД, если заданы.
+
+        Импорт требует запущенной службы: start_service_before_commands
+        поднимает её до команд. SQL с паролем лежит в файле 0600.
+        """
+        files = super().prepare_apply(plan)
+        s = plan.settings
+        dump = str(s.get("dump") or "")
+        database = str(s.get("database") or "")
+        user = str(s.get("user") or "")
+        password = str(s.get("password") or "")
+        if not (dump and database):
+            return files
+        plan.start_service_before_commands = True
+        client = "mariadb" if self.tool("mariadb") else "mysql"
+        plan.commands.append(CommandAction(
+            f"создать базу {database}",
+            [client, "-e", f"CREATE DATABASE IF NOT EXISTS `{database}`"],
+        ))
+        plan.commands.append(CommandAction(
+            f"импортировать {dump} в {database}",
+            [client, database, "-e", f"source {dump}"],
+        ))
+        if user and password:
+            sql_path = "/etc/ulim/db-user.sql"
+            sql = (f"CREATE USER IF NOT EXISTS '{user}'@'%' IDENTIFIED BY '{password}';\n"
+                   f"GRANT ALL PRIVILEGES ON `{database}`.* TO '{user}'@'%';\n"
+                   "FLUSH PRIVILEGES;\n")
+            files.append(FileChange(path=sql_path, content=sql, mode=0o600,
+                                    reason="учётная запись для веб-приложения"))
+            plan.commands.append(CommandAction(
+                f"создать пользователя БД {user}",
+                [client, "-e", f"source {sql_path}"],
+            ))
+        plan.files = files
+        return files
 
     def render(self, plan: ModulePlan) -> list[FileChange]:
         s = plan.settings

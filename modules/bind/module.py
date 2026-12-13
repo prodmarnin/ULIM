@@ -62,8 +62,29 @@ def reverse_zone(network: ipaddress.IPv4Network) -> str | None:
     return ".".join(reversed(octets)) + ".in-addr.arpa"
 
 
-def zone_records(domain: str, hostname: str, address: str, serial: int) -> str:
+def parse_records(text: str) -> list[tuple[str, str]]:
+    """'имя:адрес,...' → [(имя, адрес)]; неверные записи пропускаются."""
+    result: list[tuple[str, str]] = []
+    for chunk in str(text or "").split(","):
+        chunk = chunk.strip()
+        if ":" not in chunk:
+            continue
+        name, _, address = chunk.partition(":")
+        name, address = name.strip(), address.strip()
+        if not name:
+            continue
+        try:
+            ipaddress.ip_address(address)
+        except ValueError:
+            continue
+        result.append((name, address))
+    return result
+
+
+def zone_records(domain: str, hostname: str, address: str, serial: int,
+                 records: list[tuple[str, str]] | None = None) -> str:
     short = hostname.split(".", 1)[0] or hostname
+    extra = "".join(f"{name:<8} IN A   {ip}\n" for name, ip in records or [])
     return f"""$TTL 3600
 @   IN  SOA ns1.{domain}. root.{domain}. (
         {serial} ; serial
@@ -74,20 +95,29 @@ def zone_records(domain: str, hostname: str, address: str, serial: int) -> str:
 @       IN  NS   ns1.{domain}.
 ns1     IN  A    {address}
 {short:<8} IN A   {address}
-"""
+{extra}"""
 
 
-def reverse_records(network: ipaddress.IPv4Network, hostname: str, address: str, serial: int) -> str:
+def reverse_records(network: ipaddress.IPv4Network, hostname: str, address: str, serial: int,
+                    records: list[tuple[str, str]] | None = None) -> str:
     zone = reverse_zone(network) or ""
     last = address.rsplit(".", 1)[-1]
     short = hostname.split(".", 1)[0] or hostname
+    extra = ""
+    for name, ip in records or []:
+        try:
+            ip_obj = ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        if ip_obj in network:
+            extra += f"{ip.rsplit('.', 1)[-1]} IN PTR {name}.\n"
     return f"""$TTL 3600
 @   IN  SOA ns1.{zone}. root.{zone}. (
         {serial} 3600 900 604800 86400 )
 @   IN  NS   ns1.{zone}.
 ns1 IN  A    {address}
 {last} IN PTR {short}.
-"""
+{extra}"""
 
 
 def zone_from_soa(content: str) -> str:
@@ -131,7 +161,16 @@ class BindModule(BaseModule):
         return f"{self.prefix}{inside}"
 
     def prepare_apply(self, plan: ModulePlan) -> list[FileChange]:
+        # пакет только что установлен: named.conf и chroot могли появиться
         self.service = self.detect_service("named", "bind")
+        layout = named_layout()
+        self.prefix = layout["prefix"]
+        self.named_conf = layout["named_conf"]
+        self.zone_conf = layout["zone_conf"]
+        self.zone_file = layout["zone_file"]
+        self.rev_file = layout["rev_file"]
+        self.config_paths = [self.host(path) for path in
+                             (self.zone_conf, self.zone_file, self.rev_file)]
         return super().prepare_apply(plan)
 
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
@@ -156,6 +195,7 @@ class BindModule(BaseModule):
             "address": address.address,
             "subnet": str(address.network),
             "reverse": reverse_zone(ipaddress.ip_network(address.cidr, strict=False)) or "",
+            "records": "",
         })
         owner = view.port_owner(53, "udp")
         if owner and owner not in ("named", "bind"):
@@ -201,14 +241,16 @@ class BindModule(BaseModule):
             ),
             FileChange(
                 path=self.host(self.zone_file),
-                content=zone_records(s["zone"], s["hostname"], s["address"], serial),
+                content=zone_records(s["zone"], s["hostname"], s["address"], serial,
+                                     parse_records(s.get("records", ""))),
                 reason="прямая зона",
             ),
         ]
         if s.get("reverse"):
             files.append(FileChange(
                 path=self.host(self.rev_file),
-                content=reverse_records(network, s["hostname"], s["address"], serial),
+                content=reverse_records(network, s["hostname"], s["address"], serial,
+                                        parse_records(s.get("records", ""))),
                 reason="обратная зона",
             ))
         if self.named_conf:

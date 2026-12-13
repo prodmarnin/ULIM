@@ -249,14 +249,16 @@ CONF=/etc/wireguard/{iface}.conf
 case "$1" in
 up)
     ip link show {iface} >/dev/null 2>&1 || ip link add {iface} type wireguard
+    ip link set {iface} up
     # старые адреса снимаются: иначе после смены подсети остаётся прежний
     ip addr flush dev {iface} scope global 2>/dev/null || true
     # Address - расширение wg-quick: wg setconf его не понимает
     grep -v '^Address' "$CONF" | wg setconf {iface} /dev/stdin
+    # адрес добавляется после ip link set up: сразу после ip link add
+    # ядро может ещё не принять его, а ошибка раньше глушилась
     for addr in $(sed -n 's/^Address *= *//p' "$CONF"); do
-        ip addr add "$addr" dev {iface} 2>/dev/null || true
+        ip addr add "$addr" dev {iface} || ip addr replace "$addr" dev {iface}
     done
-    ip link set {iface} up
     ;;
 down)
     ip link del {iface} 2>/dev/null || true

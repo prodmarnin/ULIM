@@ -65,6 +65,14 @@ class DomainUsersModule(BaseModule):
             plan.warnings.append("CSV не найден или пуст: импорт не выполняется")
             return []
         group = str(plan.settings.get("group") or "").strip()
+        if group and self.tool("samba-tool"):
+            listed = self.run(["samba-tool", "group", "list"], timeout=30)
+            if group not in (listed.stdout or "").split():
+                plan.commands.append(CommandAction(
+                    f"создать группу {group}",
+                    ["samba-tool", "group", "add", group],
+                    rollback_argv=["samba-tool", "group", "delete", group],
+                ))
         for row in rows:
             plan.commands.append(CommandAction(
                 f"создать пользователя домена {row['login']}",

@@ -28,6 +28,26 @@ def fpm_binary() -> str | None:
 
 
 def pool_dir() -> str:
+    """Каталог пулов: сначала тот, что реально подключает php-fpm.conf.
+
+    В ALT /etc/php-fpm.d может существовать, но не входить в include -
+    пул оттуда не загружается, и порт 9000 не слушается.
+    """
+    for pattern in ("/etc/php-fpm.conf", "/etc/php/*/fpm/php-fpm.conf",
+                    "/etc/php-fpm/php-fpm.conf"):
+        for path in glob.glob(pattern):
+            try:
+                text = Path(path).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for line in text.splitlines():
+                stripped = line.strip()
+                if not stripped.startswith("include"):
+                    continue
+                _, _, value = stripped.partition("=")
+                for hit in glob.glob(value.strip()):
+                    if Path(hit).is_dir():
+                        return hit
     for pattern in ("/etc/php-fpm.d", "/etc/fpm*/php-fpm.d", "/etc/php/*/fpm/pool.d"):
         matches = glob.glob(pattern)
         if matches:
@@ -58,6 +78,13 @@ class PhpFpmModule(BaseModule):
         # ALT: php8.3-fpm.service, Fedora/Debian: php-fpm
         self.service = self.detect_service("php-fpm", "php8.3-fpm", "php8.2-fpm", "php8.1-fpm")
         self.config_paths = [f"{pool_dir()}/ulim.conf"]
+
+    def prepare_apply(self, plan: ModulePlan) -> list[FileChange]:
+        # пакет установлен только сейчас: юнит и каталог пулов уточняются
+        self.service = self.detect_service("php-fpm", "php8.3-fpm", "php8.2-fpm", "php8.1-fpm")
+        self.config_paths = [f"{pool_dir()}/ulim.conf"]
+        plan.settings["config"] = self.config_paths[0]
+        return super().prepare_apply(plan)
 
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
         plan = ModulePlan(self.id, self.title)

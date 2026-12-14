@@ -288,7 +288,7 @@ class TopologyEngine:
             add(TopoNode(
                 id=f"service:{name}",
                 kind="service",
-                label=name.removesuffix(".service"),
+                label=name[:-len(".service")] if name.endswith(".service") else name,
                 params={"unit": name, "description": svc.description},
                 source="systemctl",
             ))

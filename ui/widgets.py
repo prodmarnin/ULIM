@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 import curses
-from collections.abc import Callable
+from typing import Callable, Tuple, Union
 
 # имя стиля → номер цветовой пары (заполняется в init_theme)
 THEME: dict[str, int] = {}
@@ -164,7 +164,7 @@ def progress_text(offset: int, body: int, total: int) -> str:
 
 
 # ------------------------------------------------------------------ виджеты
-Line = str | tuple[str, str] | Callable[[], str | tuple[str, str]]
+Line = Union[str, Tuple[str, str], Callable[[], Union[str, Tuple[str, str]]]]
 # строка может быть ленивой: callable вычисляется в момент показа (статусы
 # модулей дорогие, их не нужно считать для строк, до которых не долистали)
 

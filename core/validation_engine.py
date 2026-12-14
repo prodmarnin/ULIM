@@ -202,7 +202,9 @@ class ValidationEngine:
                 try:
                     return CheckResult(f"HTTP {url}", accept_any, f"{exc.code} {exc.reason}")
                 finally:
-                    exc.close()
+                    # на 3.8 close() у HTTPError без fp падает KeyError
+                    if getattr(exc, "fp", None) is not None:
+                        exc.close()
             except (urllib.error.URLError, OSError) as exc:
                 return CheckResult(f"HTTP {url}", False, str(exc))
 

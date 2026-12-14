@@ -9,9 +9,13 @@ Universal Linux Infrastructure Manager — система, которая исс
 «это сервер или шлюз» — он смотрит на фактические интерфейсы, адреса, маршруты,
 шлюзы, DNS, службы и порты, а затем предлагает настройки, объясняя их.
 
-## Задать сеть (0.3.2.EXP)
+Текущая версия — `0.4.2-stable`. Репозиторий:
+https://github.com/xpress000makarenko-commits/ULIM,
+релизы с архивами: https://github.com/xpress000makarenko-commits/ULIM/releases
 
-Экспериментально: можно задать адреса интерфейсов вручную, и все модули
+## Задать сеть
+
+Можно задать адреса интерфейсов вручную, и все модули
 будут строиться по этой сети, а не только по реально настроенной.
 
 ```sh
@@ -28,6 +32,8 @@ Universal Linux Infrastructure Manager — система, которая исс
 
 ```sh
 sudo ./bin/ulim              # полноэкранный TUI
+./bin/ulim tui               # TUI явной командой
+./bin/ulim web               # веб-панель на http://127.0.0.1:9090
 ./bin/ulim discover          # что обнаружено в системе
 ./bin/ulim network-scan      # найти отвечающие узлы подключённых подсетей
 ./bin/ulim topology          # модель сети + конфликты
@@ -35,9 +41,30 @@ sudo ./bin/ulim              # полноэкранный TUI
 ./bin/ulim plan dnsmasq      # план без изменений (можно без root)
 sudo ./bin/ulim apply dnsmasq        # применение (спросит подтверждение)
 ./bin/ulim verify dnsmasq    # проверка работоспособности
+./bin/ulim services         # службы модулей
+./bin/ulim logs             # последний лог
 ```
 
 План и dry-run работают без root; применение требует root.
+
+## Интерфейсы
+
+- **TUI (curses)** — `./bin/ulim` или `./bin/ulim tui`.
+- **Текстовый интерфейс** (`ui/simple.py`) — включается автоматически, если
+  curses нет или терминал не интерактивный; работает только на stdlib.
+- **Веб-интерфейс** (в духе Cockpit) — `./bin/ulim web`:
+
+```sh
+./bin/ulim web                          # http://127.0.0.1:9090
+./bin/ulim web --port 8080 --listen 0.0.0.0
+sudo ./bin/ulim web --allow-apply        # разрешить применение модулей из веба
+```
+
+Вход — Basic-аутентификация, пользователь `admin`, пароль по умолчанию в
+`~/.config/ulim/web.pass` (можно задать `--password` или переменной
+`ULIM_WEB_PASSWORD`). Применение модулей
+из веба доступно только с `--allow-apply` и от root. В TUI и текстовом
+интерфейсе есть пункт «Веб-версия»: поднимает панель и открывает браузер.
 
 ## Пакеты и локальные файлы
 
@@ -137,11 +164,15 @@ sudo ./bin/ulim deploy DE-HQ-SRV dnsmasq
 | `nat` | шлюз: `ip_forward` + masquerade (firewalld или nftables) |
 | `ufw` | межсетевой экран: порты SSH и выбранных служб |
 | `firewalld` | межсетевой экран Fedora/ALT: порты всех модулей плана |
+| `routes` | статические маршруты (сохраняются через systemd-юнит) |
+| `gre` | GRE / IP-in-IP туннель между узлами |
+| `vlan` | VLAN-подынтерфейсы 802.1Q (router-on-a-stick, тегированные линки) |
 | **Веб и прокси** | |
 | `nginx` | веб-сервер: свободный порт, server_name, `nginx -t` |
 | `httpd` | Apache: пути/служба по дистрибутиву |
 | `squid` | прокси 3128: ACL только для локальных подсетей |
 | `haproxy` | балансировщик: frontend на свободном порту → локальный веб |
+| `ca` | центр сертификации (openssl) для внутренних сервисов |
 | **Файлы и хранилище** | |
 | `samba` | SMB-каталог: секция в smb.conf между маркерами |
 | `samba-dc` | контроллер домена AD (provision только с паролем) |
@@ -169,6 +200,7 @@ sudo ./bin/ulim deploy DE-HQ-SRV dnsmasq
 | `tftp` | TFTP-сервер (PXE, образы) |
 | `vsftpd` | FTP-сервер: chroot, пассивный диапазон |
 | `cups` | система печати |
+| `yandex-browser` | Яндекс Браузер (rpm из официального репозитория Яндекса) |
 | **Мониторинг** | |
 | `prometheus` | сбор метрик: цели node_exporter |
 | `node-exporter` | метрики машины |
@@ -176,6 +208,8 @@ sudo ./bin/ulim deploy DE-HQ-SRV dnsmasq
 | `zabbix-agent` | агент Zabbix |
 | **Домен и защита** | |
 | `sssd` | вход в домен AD/LDAP |
+| `users` | локальные учётные записи и sudo без пароля |
+| `domain-users` | импорт пользователей в домен Samba DC из CSV |
 | `fail2ban` | защита SSH от перебора |
 
 ### Компоненты, которые могут понадобиться на демоэкзамене
@@ -223,11 +257,12 @@ sudo ./bin/ulim deploy DE-HQ-SRV dnsmasq
 ## Требования
 
 - Linux с systemd (Fedora, ALT Linux, Debian/Ubuntu и т.п.);
-- Python 3.10+ (только стандартная библиотека);
+- Python 3.8+ (только стандартная библиотека);
 - `iproute2`; для проверки конкретных модулей нужны их пакеты
   (`dnsmasq`, `nginx`, `frr`, `wireguard-tools`, `fail2ban`, `ufw`) и root;
 - для TUI: терминал UTF-8 и модуль curses (в Fedora входит в python3;
-  в ALT/Debian ставится отдельно: python3-curses).
+  в ALT/Debian ставится отдельно: python3-curses). Без curses работает
+  текстовый интерфейс.
 
 ## Тесты
 
@@ -238,15 +273,25 @@ python3 -m unittest discover -s tests -t .
 Покрыто: парсеры discovery на реальных форматах вывода, модель топологии и
 конфликты, выбор DHCP-диапазона, планы dnsmasq/wireguard/nginx/ufw, порядок
 зависимостей, бэкап/восстановление, транзакционный откат deployment, разбор
-DNS-пакетов.
+DNS-пакетов, заданная сеть (`network_override`), веб-API (`ulim web`),
+совместимость с Python 3.8 и ALT Linux. Полный набор на Fedora: 219 тестов,
+все проходят.
+
+```sh
+./scripts/live-test.sh    # живой прогон модулей (на стенде)
+./scripts/test-matrix.sh  # тесты на нескольких версиях Python через uv
+```
 
 ## Структура
 
 ```
 bin/ulim                     точка входа CLI/TUI
 core/                        system, discovery, topology, engines, backup, logger, state
-modules/<id>/module.py       компоненты (dnsmasq, nginx, frr, wireguard, fail2ban, ufw)
-ui/                          curses TUI: app, dashboard, topology, module menu, config
+modules/<id>/module.py       компоненты (dnsmasq, nginx, frr, wireguard, fail2ban, ufw, ...)
+ui/                          интерфейсы: curses TUI, текстовый (simple.py), вьюхи
+web/                         веб-интерфейс (stdlib http.server)
+conf/                        примеры inventory/proxmox, network.json
+scripts/                     live-test.sh, test-matrix.sh
 tests/                       unittest
 docs/architecture.md         архитектура и модель данных
 ```

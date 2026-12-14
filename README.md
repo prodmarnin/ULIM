@@ -10,8 +10,8 @@ Universal Linux Infrastructure Manager — система, которая исс
 шлюзы, DNS, службы и порты, а затем предлагает настройки, объясняя их.
 
 Текущая версия — `0.4.2-stable`. Репозиторий:
-https://github.com/xpress000makarenko-commits/ULIM,
-релизы с архивами: https://github.com/xpress000makarenko-commits/ULIM/releases
+https://github.com/prodmarnin/ULIM,
+релизы с архивами: https://github.com/prodmarnin/ULIM/releases
 
 ## Задать сеть
 

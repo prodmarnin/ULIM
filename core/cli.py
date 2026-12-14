@@ -659,7 +659,7 @@ def cmd_tui(args) -> int:
     except ImportError as exc:
         print(
             f"TUI недоступен: {exc}.\n"
-            "Установите модуль curses (ALT/Debian: python3-curses) "
+            "Установите модуль curses (ALT: python3-modules-curses, Debian: python3-curses) "
             "или используйте подкоманды: ulim --help."
         )
         return 1

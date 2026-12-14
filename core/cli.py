@@ -651,19 +651,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def cmd_tui(args) -> int:
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        print("TUI требует терминал. Используйте подкоманды (ulim --help).")
-        return 1
-    try:
-        from ui.app import run_app
-    except ImportError as exc:
-        print(
-            f"TUI недоступен: {exc}.\n"
-            "Установите модуль curses (ALT: python3-modules-curses, Debian: python3-curses) "
-            "или используйте подкоманды: ulim --help."
-        )
-        return 1
-    return run_app()
+    # Полноэкранный TUI требует curses и терминал; иначе - встроенный
+    # текстовый интерфейс (ui/simple.py), ничего докачивать не нужно.
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        try:
+            from ui.app import run_app
+        except ImportError:
+            run_app = None
+        if run_app is not None:
+            return run_app()
+    from ui.simple import run_simple
+
+    return run_simple(Path(__file__).resolve().parent.parent)
 
 
 def main(argv: list[str] | None = None) -> int:

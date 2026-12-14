@@ -315,18 +315,44 @@ class App:
 
     # -- веб-версия ----------------------------------------------------
     def web_flow(self) -> None:
-        """Поднять веб-панель и открыть её в браузере."""
+        """Поднять веб-панель (отдельным процессом) и открыть её в браузере.
+
+        Отдельный процесс обязателен: веб-сервер в потоке процесса curses
+        зависал (общий терминал и GIL с TUI).
+        """
+        import socket
+        import subprocess
+        import sys
+        import time
         import webbrowser
 
-        from web.server import PASSWORD_FILE, start_background
+        from web.server import PASSWORD_FILE
 
-        if self.web_server is None:
-            try:
-                self.web_server = start_background("127.0.0.1", 9090)
-            except OSError as exc:
-                message(self.win, f"Не удалось запустить веб-версию: {exc}")
-                return
         url = "http://127.0.0.1:9090/"
+
+        def port_open() -> bool:
+            try:
+                with socket.create_connection(("127.0.0.1", 9090), timeout=0.5):
+                    return True
+            except OSError:
+                return False
+
+        if not port_open():
+            log_path = "/tmp/ulim-web.log"
+            with open(log_path, "ab") as log_file:
+                subprocess.Popen(
+                    [sys.executable, str(self.project_root / "bin" / "ulim"),
+                     "web", "--port", "9090"],
+                    stdout=log_file, stderr=log_file,
+                    start_new_session=True, close_fds=True,
+                )
+            for _ in range(20):
+                if port_open():
+                    break
+                time.sleep(0.25)
+            else:
+                message(self.win, f"Веб-версия не поднялась за 5 с: смотрите {log_path}")
+                return
         opened = webbrowser.open(url)
         message(
             self.win,

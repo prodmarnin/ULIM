@@ -89,7 +89,16 @@ const $ = id => document.getElementById(id);
 function msg(text) { $('msg').textContent = text || ''; }
 
 async function api(path, options) {
-  const r = await fetch(path, options);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20000);
+  let r;
+  try {
+    r = await fetch(path, Object.assign({signal: controller.signal}, options || {}));
+  } catch (exc) {
+    return {error: exc.name === 'AbortError' ? 'таймаут запроса (20 с)' : 'нет связи с сервером'};
+  } finally {
+    clearTimeout(timer);
+  }
   const data = await r.json().catch(() => ({}));
   if (!r.ok && !data.error) data.error = 'ошибка ' + r.status;
   return data;

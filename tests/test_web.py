@@ -4,6 +4,8 @@ from __future__ import annotations
 import base64
 import json
 import os
+import tempfile
+from pathlib import Path
 import threading
 import unittest
 import urllib.error
@@ -73,6 +75,27 @@ class WebServerTest(unittest.TestCase):
 
     def test_unknown_path_404(self):
         self.assertEqual(self._request("/nope", auth=AUTH)[0], 404)
+
+    def test_service_forbidden_without_flag(self):
+        code, _body = self._request("/api/service/nginx/restart", auth=AUTH, method="POST")
+        self.assertEqual(code, 403)
+
+    def test_network_api(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"ULIM_NETWORK_FILE": str(Path(tmp) / "n.json")}):
+                code, body = self._request("/api/network", auth=AUTH)
+                self.assertEqual(code, 200)
+                self.assertEqual(json.loads(body)["overrides"], {})
+                request = urllib.request.Request(
+                    self.base + "/api/network",
+                    data=json.dumps({"iface": "eth0", "cidr": "10.0.0.1/24"}).encode(),
+                    method="POST",
+                )
+                request.add_header("Authorization", AUTH)
+                request.add_header("Content-Type", "application/json")
+                with urllib.request.urlopen(request, timeout=5) as resp:
+                    data = json.loads(resp.read())
+                self.assertEqual(data["overrides"], {"eth0": "10.0.0.1/24"})
 
     def test_apply_forbidden_without_flag(self):
         code, _body = self._request("/api/apply/nginx", auth=AUTH, method="POST")

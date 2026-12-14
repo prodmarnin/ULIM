@@ -35,45 +35,178 @@ HTML = """<!doctype html>
  header { padding: 14px 22px; background: #151b22; border-bottom: 1px solid #232c36;
           display: flex; gap: 14px; align-items: baseline; }
  header b { font-size: 20px; } header span { color: #7f8c9b; }
- main { padding: 18px 22px; display: grid; gap: 16px; max-width: 1100px; }
+ main { padding: 18px 22px; display: grid; gap: 16px; max-width: 1200px; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); }
  .card { background: #151b22; border: 1px solid #232c36; border-radius: 10px; padding: 14px 18px; }
+ .wide { grid-column: 1 / -1; }
  .card h2 { margin: 0 0 10px; font-size: 14px; color: #7f8c9b; text-transform: uppercase; letter-spacing: .08em; }
  table { width: 100%; border-collapse: collapse; font-size: 14px; }
  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid #1d2530; }
  th { color: #7f8c9b; font-weight: 500; }
  .ok { color: #46d98a; } .bad { color: #ef6b6b; } .dim { color: #7f8c9b; }
- button { background: #223247; color: #dde3ea; border: 1px solid #2f4460; border-radius: 6px;
-          padding: 4px 10px; cursor: pointer; }
+ button, input, select { background: #223247; color: #dde3ea; border: 1px solid #2f4460;
+          border-radius: 6px; padding: 4px 10px; cursor: pointer; font-size: 13px; }
+ input, select { background: #101418; cursor: text; }
  button:hover { background: #2b3f5a; }
- #msg { color: #f0c674; min-height: 1em; }
+ button.small { padding: 2px 7px; font-size: 12px; }
+ #msg { color: #f0c674; min-height: 1em; margin: 6px 0; }
+ pre { background: #0c1014; border: 1px solid #1d2530; border-radius: 8px; padding: 10px;
+       max-height: 340px; overflow: auto; font-size: 12px; white-space: pre-wrap; }
+ .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
 </style>
 </head>
 <body>
 <header><b>ULIM</b><span>Universal Linux Infrastructure Manager</span></header>
 <main>
  <div class="card"><h2>Узел</h2><div id="host" class="dim">загрузка...</div></div>
- <div class="card"><h2>Интерфейсы</h2><table id="ifaces"></table></div>
- <div class="card"><h2>Модули <button onclick="load()">обновить</button></h2>
-   <div id="msg"></div><table id="modules"></table></div>
+
+ <div class="card"><h2>Задать сеть</h2>
+   <div id="netlist" class="dim">...</div>
+   <div class="row">
+     <select id="iface"></select>
+     <input id="cidr" placeholder="192.168.100.1/24" size="18">
+     <button onclick="setNet()">Задать</button>
+     <button onclick="clearNet()">Сбросить</button>
+   </div>
+ </div>
+
+ <div class="card wide"><h2>Интерфейсы</h2><table id="ifaces"></table></div>
+
+ <div class="card wide"><h2>Модули <button class="small" onclick="loadModules()">обновить</button></h2>
+   <div id="msg"></div>
+   <table id="modules"></table>
+ </div>
+
+ <div class="card wide"><h2>План модуля</h2><pre id="plan">выберите «План» у модуля</pre></div>
+
+ <div class="card"><h2>Проверка инфраструктуры <button class="small" onclick="checkHealth()">запустить</button></h2>
+   <pre id="health">не запускалась</pre></div>
+
+ <div class="card"><h2>Логи <button class="small" onclick="showLogs()">показать</button></h2>
+   <pre id="logs">нажмите «показать»</pre></div>
 </main>
 <script>
+const $ = id => document.getElementById(id);
+function msg(text) { $('msg').textContent = text || ''; }
+
+async function api(path, options) {
+  const r = await fetch(path, options);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok && !data.error) data.error = 'ошибка ' + r.status;
+  return data;
+}
+
 async function load() {
-  const r = await fetch('/api/status');
-  if (!r.ok) { document.getElementById('msg').textContent = 'ошибка ' + r.status; return; }
-  const d = await r.json();
-  document.getElementById('host').textContent =
-    d.host + ' · ' + d.os + ' · шлюз: ' + (d.gateways[0] || 'нет') + ' · конфликтов: ' + d.conflicts;
-  const t = document.getElementById('ifaces');
+  const d = await api('/api/status');
+  if (d.error) { $('host').textContent = d.error; return; }
+  $('host').textContent = d.host + ' · ' + d.os + ' · шлюз: ' + (d.gateways[0] || 'нет') + ' · конфликтов: ' + d.conflicts;
+  const t = $('ifaces');
   t.innerHTML = '<tr><th>интерфейс</th><th>состояние</th><th>адреса</th></tr>' +
     d.interfaces.map(i => '<tr><td>' + i.name + '</td><td class="' + (i.state === 'UP' ? 'ok' : 'dim') +
       '">' + i.state + '</td><td>' + (i.addresses.join(', ') || '-') + '</td></tr>').join('');
-  const m = document.getElementById('modules');
-  m.innerHTML = '<tr><th>модуль</th><th>служба</th><th>состояние</th><th>установлен</th></tr>' +
-    d.modules.map(x => '<tr><td>' + x.id + '</td><td>' + (x.service || '-') + '</td><td class="' +
-      (x.state === 'active' ? 'ok' : (x.state === 'inactive' || x.state === 'not-configured' ? 'dim' : 'bad')) + '">' +
-      x.state + '</td><td>' + (x.installed ? 'да' : 'нет') + '</td></tr>').join('');
+  const sel = $('iface');
+  const current = sel.value;
+  sel.innerHTML = d.interfaces.map(i => '<option>' + i.name + '</option>').join('');
+  if (current) sel.value = current;
+  loadModules(d.modules);
 }
-load(); setInterval(load, 10000);
+
+function loadModules(modules) {
+  if (!modules) { api('/api/status').then(d => loadModules(d.modules)); return; }
+  const m = $('modules');
+  m.innerHTML = '<tr><th>модуль</th><th>служба</th><th>состояние</th><th>установлен</th><th>действия</th></tr>' +
+    modules.map(x => {
+      const cls = x.state === 'active' ? 'ok' : (x.state === 'inactive' || x.state === 'not-configured' ? 'dim' : 'bad');
+      const svc = x.service
+        ? '<button class="small" onclick="svc(\'' + x.id + '\',\'start\')">старт</button> ' +
+          '<button class="small" onclick="svc(\'' + x.id + '\',\'stop\')">стоп</button> ' +
+          '<button class="small" onclick="svc(\'' + x.id + '\',\'restart\')">рестарт</button>'
+        : '-';
+      return '<tr><td>' + x.id + '</td><td>' + (x.service || '-') + '</td><td class="' + cls + '">' + x.state +
+        '</td><td>' + (x.installed ? 'да' : 'нет') + '</td><td>' +
+        '<button class="small" onclick="plan(\'' + x.id + '\')">План</button> ' +
+        '<button class="small" onclick="apply(\'' + x.id + '\')">Применить</button> ' + svc + '</td></tr>';
+    }).join('');
+}
+
+async function setNet() {
+  const d = await api('/api/network', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({iface: $('iface').value, cidr: $('cidr').value})});
+  msg(d.error || (d.ok ? 'сеть сохранена' : 'не сохранено'));
+  loadNet(); load();
+}
+async function clearNet() {
+  const d = await api('/api/network', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({iface: $('iface').value, cidr: ''})});
+  msg(d.error || 'сброшено'); loadNet(); load();
+}
+async function loadNet() {
+  const d = await api('/api/network');
+  $('netlist').textContent = d.error ? d.error : (Object.keys(d.overrides).length
+    ? Object.entries(d.overrides).map(([k, v]) => k + ' = ' + v).join(', ')
+    : 'заданная сеть не настроена (' + d.path + ')');
+}
+async function plan(id) {
+  $('plan').textContent = 'строю план ' + id + '...';
+  const d = await api('/api/plan/' + encodeURIComponent(id));
+  if (d.error) { $('plan').textContent = d.error; return; }
+  $('plan').textContent = d.plans.map(p =>
+    '=== ' + p.title + ' ===
+' +
+    p.notes.map(n => '• ' + n).join('
+') +
+    (p.warnings.length ? '
+
+! ' + p.warnings.join('
+! ') : '') +
+    (p.conflicts.length ? '
+
+КОНФЛИКТЫ:
+' + p.conflicts.map(c => '[' + c.severity + '] ' + c.message).join('
+') : '') +
+    '
+
+ФАЙЛЫ:
+' + p.files.map(f => f.path + '
+' + f.diff).join('
+') +
+    '
+КОМАНДЫ:
+' + (p.commands.length ? p.commands.join('
+') : '-') +
+    '
+СЛУЖБЫ: ' + (p.services.join(', ') || '-')
+  ).join('
+
+');
+}
+async function apply(id) {
+  if (!confirm('Применить ' + id + '?')) return;
+  msg('применяю ' + id + '...');
+  const d = await api('/api/apply/' + encodeURIComponent(id), {method: 'POST'});
+  msg(d.error || ('итог: ' + (d.ok ? 'OK' : 'FAIL') + (d.rolled_back ? ' (откат)' : '') + ' ' + (d.messages || []).join('; ')));
+  load(); loadNet();
+}
+async function svc(id, action) {
+  const d = await api('/api/service/' + encodeURIComponent(id) + '/' + action, {method: 'POST'});
+  msg(d.error || (action + ' ' + (d.unit || id) + ': ' + (d.ok ? 'OK' : 'FAIL') + ' ' + (d.detail || '')));
+  loadModules();
+}
+async function checkHealth() {
+  $('health').textContent = 'проверяю...';
+  const d = await api('/api/health');
+  if (d.error) { $('health').textContent = d.error; return; }
+  $('health').textContent = d.modules.map(m => (m.ok ? 'OK   ' : 'FAIL ') + m.module +
+    (m.ok ? '' : '
+     ' + m.checks.filter(c => c.ok === false).map(c => c.name + ': ' + c.detail).join('
+     '))).join('
+');
+}
+async function showLogs() {
+  const d = await api('/api/logs');
+  $('logs').textContent = d.error ? d.error : (d.file ? '# ' + d.file + '
+' + d.lines.join('') : 'логов нет');
+}
+load(); loadNet(); setInterval(load, 15000);
 </script>
 </body>
 </html>
@@ -126,6 +259,128 @@ def status_payload() -> dict:
             for module in modules.all()
         ],
     }
+
+
+def topology_payload() -> dict:
+    """Модель топологии: объекты и конфликты."""
+    from core.context import load_context
+
+    _snapshot, topology, _modules, _view = load_context()
+    return {
+        "nodes": len(topology.nodes),
+        "conflicts": [
+            {"severity": getattr(c, "severity", "?"), "message": c.message}
+            for c in topology.conflicts
+        ],
+    }
+
+
+def plan_payload(module_id: str) -> dict:
+    """План модуля: заметки, файлы (с diff), команды, службы."""
+    from core.configuration_engine import ConfigurationEngine
+    from core.context import load_context
+
+    _snapshot, _topology, modules, view = load_context()
+    if modules.get(module_id) is None:
+        return {"error": f"модуль {module_id!r} не найден"}
+    changesets = ConfigurationEngine(modules, view).build([module_id])
+    result = []
+    for cs in changesets:
+        plan = cs.plan
+        result.append({
+            "module": cs.module_id,
+            "title": plan.title,
+            "notes": list(plan.notes),
+            "warnings": list(plan.warnings),
+            "conflicts": [
+                {"severity": getattr(c, "severity", "?"), "message": c.message}
+                for c in plan.conflicts
+            ],
+            "files": [
+                {"path": change.path, "diff": change.diff()[:6000]}
+                for change in cs.files
+            ],
+            "commands": [command.description for command in cs.commands],
+            "services": list(plan.service_actions),
+        })
+    return {"plans": result}
+
+
+def network_payload() -> dict:
+    """Текущая и заданная сеть."""
+    from core.network_override import load_overrides, override_path
+
+    path = override_path()
+    return {"path": str(path), "overrides": load_overrides(path)}
+
+
+def network_set(iface: str, cidr: str) -> dict:
+    """Задать адрес интерфейсу (или сбросить пустым cidr)."""
+    from core.network_override import load_overrides, normalize_cidr, override_path, save_overrides
+
+    if not iface or not iface.replace("-", "").replace(".", "").replace("_", "").isalnum():
+        return {"ok": False, "error": "неверное имя интерфейса"}
+    path = override_path()
+    overrides = load_overrides(path)
+    if not cidr:
+        overrides.pop(iface, None)
+    else:
+        try:
+            overrides[iface] = normalize_cidr(cidr)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+    save_overrides(path, overrides)
+    return {"ok": True, "overrides": overrides}
+
+
+def logs_payload(lines: int = 60) -> dict:
+    """Последний лог ULIM."""
+    from core.cli import DEFAULT_LOG_DIR
+    from core.logger import tail_log
+
+    files = sorted(DEFAULT_LOG_DIR.glob("*.log")) if DEFAULT_LOG_DIR.is_dir() else []
+    if not files:
+        return {"file": "", "lines": []}
+    return {"file": str(files[-1]), "lines": list(tail_log(files[-1], max(1, min(lines, 500))))}
+
+
+def health_payload() -> dict:
+    """Проверка инфраструктуры: health всех установленных компонентов."""
+    from core.context import load_context
+    from core.validation_engine import ValidationEngine
+
+    _snapshot, _topology, modules, _view = load_context()
+    validator = ValidationEngine()
+    result = []
+    for module in modules.all():
+        if not module.status().installed:
+            continue
+        checks = validator.module_health(module)
+        failed = [c for c in checks if c.ok is False]
+        result.append({
+            "module": module.id,
+            "ok": not failed,
+            "checks": [{"name": c.name, "ok": c.ok, "detail": c.detail[:200]} for c in checks],
+        })
+    return {"modules": result}
+
+
+def service_action(module_id: str, action: str) -> dict:
+    """start/stop/restart службы модуля (только при --allow-apply и root)."""
+    from core.context import load_context
+    from core.system import is_root, run
+
+    if not is_root():
+        return {"ok": False, "error": "нужен root"}
+    if action not in ("start", "stop", "restart"):
+        return {"ok": False, "error": "недопустимое действие"}
+    _snapshot, _topology, modules, _view = load_context()
+    module = modules.get(module_id)
+    if module is None or not module.service:
+        return {"ok": False, "error": "у модуля нет службы"}
+    out = run(["systemctl", action, module.service], timeout=120)
+    return {"ok": out.returncode == 0, "unit": module.service,
+            "detail": (out.stdout + out.stderr).strip()[:300]}
 
 
 def apply_module(module_id: str) -> dict:
@@ -197,25 +452,59 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             return self._send(200, HTML, "text/html; charset=utf-8")
         if path == "/api/status":
-            try:
-                return self._json(status_payload())
-            except Exception as exc:  # ошибка обнаружения не роняет сервер
-                return self._json({"error": f"{type(exc).__name__}: {exc}"}, 500)
+            return self._safe(status_payload)
+        if path == "/api/topology":
+            return self._safe(topology_payload)
+        if path == "/api/network":
+            return self._safe(network_payload)
+        if path == "/api/logs":
+            return self._safe(logs_payload)
+        if path == "/api/health":
+            return self._safe(health_payload)
+        if path.startswith("/api/plan/"):
+            module_id = path.rsplit("/", 1)[-1]
+            return self._safe(lambda: plan_payload(module_id))
         return self._json({"error": "not found"}, 404)
+
+    def _safe(self, builder) -> None:
+        """Ошибка обнаружения не роняет сервер, а уходит в JSON."""
+        try:
+            payload = builder()
+        except Exception as exc:
+            return self._json({"error": f"{type(exc).__name__}: {exc}"}, 500)
+        code = 404 if isinstance(payload, dict) and payload.get("error") else 200
+        return self._json(payload, code)
 
     def do_POST(self) -> None:  # noqa: N802
         if not self._auth_ok():
             return self._unauthorized()
         path = urlparse(self.path).path
-        if not path.startswith("/api/apply/"):
-            return self._json({"error": "not found"}, 404)
-        if not self.allow_apply:
-            return self._json({"error": "применение из веба запрещено: запустите с --allow-apply"}, 403)
         length = int(self.headers.get("Content-Length") or 0)
         if length > MAX_BODY:
             return self._json({"error": "слишком большой запрос"}, 413)
-        module_id = path.rsplit("/", 1)[-1]
-        return self._json(apply_module(module_id))
+        body = {}
+        if length:
+            try:
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                return self._json({"error": "тело запроса не JSON"}, 400)
+            if not isinstance(body, dict):
+                return self._json({"error": "ожидается JSON-объект"}, 400)
+        if path == "/api/network":
+            return self._safe(lambda: network_set(str(body.get("iface") or ""),
+                                                 str(body.get("cidr") or "")))
+        if path.startswith("/api/apply/"):
+            if not self.allow_apply:
+                return self._json({"error": "применение из веба запрещено: запустите с --allow-apply"}, 403)
+            return self._safe(lambda: apply_module(path.rsplit("/", 1)[-1]))
+        if path.startswith("/api/service/"):
+            if not self.allow_apply:
+                return self._json({"error": "управление службами из веба запрещено: запустите с --allow-apply"}, 403)
+            parts = path.rsplit("/", 2)
+            if len(parts) != 3:
+                return self._json({"error": "формат: /api/service/<модуль>/<действие>"}, 400)
+            return self._safe(lambda: service_action(parts[1], parts[2]))
+        return self._json({"error": "not found"}, 404)
 
 
 def start_background(host: str = "127.0.0.1", port: int = 9090, *,

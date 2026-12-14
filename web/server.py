@@ -15,6 +15,7 @@ import hmac
 import json
 import os
 import secrets
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
@@ -215,6 +216,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "слишком большой запрос"}, 413)
         module_id = path.rsplit("/", 1)[-1]
         return self._json(apply_module(module_id))
+
+
+def start_background(host: str = "127.0.0.1", port: int = 9090, *,
+                     allow_apply: bool = False, password: str = "") -> ThreadingHTTPServer:
+    """Запустить веб-интерфейс в фоновом потоке (для TUI).
+
+    Возвращает сервер: его можно остановить через shutdown()/server_close().
+    """
+    Handler.password = load_password(password)
+    Handler.allow_apply = allow_apply
+    server = ThreadingHTTPServer((host, port), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True,
+                              name="ulim-web")
+    thread.start()
+    return server
 
 
 def serve(host: str = "127.0.0.1", port: int = 9090, *,

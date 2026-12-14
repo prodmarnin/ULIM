@@ -12,7 +12,7 @@ from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from web.server import Handler, load_password
+from web.server import Handler, load_password, start_background
 
 AUTH = "Basic " + base64.b64encode(b"admin:secret").decode()
 
@@ -77,6 +77,24 @@ class WebServerTest(unittest.TestCase):
     def test_apply_forbidden_without_flag(self):
         code, _body = self._request("/api/apply/nginx", auth=AUTH, method="POST")
         self.assertEqual(code, 403)
+
+
+class BackgroundTest(unittest.TestCase):
+    def test_start_background_serves(self):
+        server = start_background("127.0.0.1", 0, password="secret")
+        try:
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+            request = urllib.request.Request(base + "/", headers={"Authorization": AUTH})
+            with urllib.request.urlopen(request, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_tui_menu_has_web_item(self):
+        from ui.app import MENU_ITEMS
+
+        self.assertIn("Веб-версия", [title for _icon, title, _desc in MENU_ITEMS])
 
 
 class PasswordTest(unittest.TestCase):

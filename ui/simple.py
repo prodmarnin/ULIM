@@ -16,6 +16,7 @@ ULIM {version} - текстовый интерфейс (без curses)
  5. План модуля
  6. Применить модуль
  7. Проверка инфраструктуры
+ 8. Веб-версия (открыть в браузере)
  0. Выход
 """
 
@@ -149,6 +150,28 @@ def _health() -> None:
         print(f"{module.id:16} {'OK' if not failed else 'FAIL ' + failed[0].name}")
 
 
+_WEB_SERVER = None
+
+
+def _web() -> None:
+    """Поднять веб-панель (один раз) и открыть её в браузере."""
+    global _WEB_SERVER
+    import webbrowser
+
+    from web.server import PASSWORD_FILE, start_background
+
+    if _WEB_SERVER is None:
+        try:
+            _WEB_SERVER = start_background("127.0.0.1", 9090)
+        except OSError as exc:
+            print(f"Не удалось запустить веб-версию: {exc}")
+            return
+    url = "http://127.0.0.1:9090/"
+    print(f"Веб-версия: {url} (admin, пароль: {PASSWORD_FILE})")
+    if not webbrowser.open(url):
+        print("Браузер открыть не удалось: откройте адрес вручную.")
+
+
 def run_simple(project_root=None) -> int:
     from core import __version__
     from core.context import load_context
@@ -174,5 +197,7 @@ def run_simple(project_root=None) -> int:
                 (_plan if choice == "5" else _apply)(module_id)
         elif choice == "7":
             _health()
+        elif choice == "8":
+            _web()
         else:
             print("Нет такого пункта.")

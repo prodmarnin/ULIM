@@ -64,6 +64,7 @@ MENU_ITEMS = [
     ("☰", "Настройки системы", "dry-run, каталоги бэкапов и состояния"),
     ("▤", "Виртуальные машины Proxmox", "гости из локального PVE или настроенного API"),
     ("⌕", "Обнаружение сети и ВМ", "активный поиск узлов и локальных виртуальных машин"),
+    ("◉", "Веб-версия", "панель ULIM в браузере (localhost:9090)"),
 ]
 
 # заголовки групп перед пунктом с указанным индексом
@@ -80,6 +81,7 @@ class App:
         self.proxmox_result: ProxmoxResult = discover_proxmox(timeout=2)
         self.virtualization_result: VirtualizationResult = discover_local_virtual_machines()
         self.network_scan: NetworkScan | None = None
+        self.web_server = None
         self.refresh()
 
     # -- контекст -----------------------------------------------------
@@ -301,6 +303,8 @@ class App:
             )
             if result is not None:
                 self.proxmox_result = result
+        elif choice == 13:
+            self.web_flow()
         elif choice == 12:
             scan, virtual_machines, proxmox = draw_discovery_view(
                 self.win, self.snapshot, self.inventory,
@@ -308,6 +312,28 @@ class App:
             self.network_scan = scan
             self.virtualization_result = virtual_machines
             self.proxmox_result = proxmox
+
+    # -- веб-версия ----------------------------------------------------
+    def web_flow(self) -> None:
+        """Поднять веб-панель и открыть её в браузере."""
+        import webbrowser
+
+        from web.server import PASSWORD_FILE, start_background
+
+        if self.web_server is None:
+            try:
+                self.web_server = start_background("127.0.0.1", 9090)
+            except OSError as exc:
+                message(self.win, f"Не удалось запустить веб-версию: {exc}")
+                return
+        url = "http://127.0.0.1:9090/"
+        opened = webbrowser.open(url)
+        message(
+            self.win,
+            f"Веб-версия: {url}\n"
+            f"Пользователь: admin, пароль: {PASSWORD_FILE}\n"
+            + ("Браузер открыт." if opened else "Браузер открыть не удалось: откройте адрес вручную."),
+        )
 
     # -- компоненты ---------------------------------------------------
     def modules_flow(self, title: str) -> None:

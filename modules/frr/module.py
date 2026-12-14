@@ -24,7 +24,10 @@ def ospf_candidates(view) -> list[str]:  # noqa: ANN001
     """Подсети, которые имеет смысл анонсировать по OSPF (все глобальные IPv4)."""
     nets = []
     for iface in view.interfaces():
-        if iface.kind == "loopback" or not iface.up:
+        if iface.kind == "loopback":
+            continue
+        # у wireguard/tun состояние UNKNOWN при поднятом линке: не отбрасываем
+        if not iface.up and iface.state != "UNKNOWN":
             continue
         for addr in iface.ipv4():
             if addr.scope == "global" and str(addr.network) not in nets:
@@ -52,10 +55,29 @@ class FrrModule(BaseModule):
             ))
             return plan
         plan.settings["interfaces"] = [i.name for i in ifaces]
-        plan.settings["networks"] = ospf_candidates(view)
-        addresses = [
-            a.address for i in ifaces for a in i.ipv4() if a.scope == "global"
+        plan.settings["tunnel_interfaces"] = [
+            i.name for i in view.interfaces()
+            if i.kind in ("wireguard", "tun", "tunnel", "vti")
+            and any(a.scope == "global" for a in i.ipv4())
         ]
+        plan.settings["networks"] = ospf_candidates(view)
+        # router-id должен быть уникальным в домене OSPF: одинаковый
+        # NAT-адрес на всех машинах не давал установить соседство.
+        # Приоритет: туннель, затем LAN без маршрута по умолчанию, затем остальные.
+        primary = view.primary_interface()
+        primary_name = primary.name if primary else ""
+        tunnel_names = set(plan.settings["tunnel_interfaces"])
+
+        def rid_rank(iface) -> tuple[int, int]:
+            if iface.name in tunnel_names:
+                return (0, 0)
+            return (1 if iface.name != primary_name else 2, 0)
+
+        ordered = sorted(
+            (i for i in ifaces if any(a.scope == "global" for a in i.ipv4())),
+            key=rid_rank,
+        )
+        addresses = [a.address for i in ordered for a in i.ipv4() if a.scope == "global"]
         plan.settings["router_id"] = addresses[0] if addresses else "0.0.0.0"
         plan.settings["enable_ospf"] = False
         plan.settings["hostname"] = view.snapshot.system.hostname
@@ -82,8 +104,13 @@ class FrrModule(BaseModule):
                  "log syslog informational",
                  "service integrated-vtysh-config",
                  "!", "! zebra: интерфейсы видны FRR, адреса не меняются"]
+        tunnels = set(s.get("tunnel_interfaces") or [])
         for name in s["interfaces"]:
-            lines += [f"interface {name}", "!", ]
+            lines.append(f"interface {name}")
+            if name in tunnels:
+                # поверх туннелей OSPF лучше в point-to-point: без выбора DR/BDR
+                lines.append(" ip ospf network point-to-point")
+            lines.append("!")
         lines += ["! ip_forward не меняется: это отдельное решение админа", ""]
         if s.get("enable_ospf") and s.get("networks"):
             lines += ["router ospf", " ospf router-id " + str(s.get("router_id") or "0.0.0.0")]

@@ -645,9 +645,25 @@ def build_parser() -> argparse.ArgumentParser:
     np_.add_argument("iface", nargs="?", help="только этот интерфейс")
     p.set_defaults(func=cmd_network)
 
+    p = sub.add_parser("web", help="веб-интерфейс (экспериментальный, в духе cockpit)")
+    p.add_argument("--port", type=int, default=9090, help="порт (по умолчанию 9090)")
+    p.add_argument("--listen", default="127.0.0.1",
+                   help="адрес (по умолчанию только localhost)")
+    p.add_argument("--password", default="", help="пароль (по умолчанию из web.pass)")
+    p.add_argument("--allow-apply", action="store_true",
+                   help="разрешить применение модулей из веба (нужен root)")
+    p.set_defaults(func=cmd_web)
+
     p = sub.add_parser("tui", help="полноэкранный интерфейс")
     p.set_defaults(func=cmd_tui)
     return parser
+
+
+def cmd_web(args) -> int:
+    from web.server import serve
+
+    return serve(args.listen, args.port,
+                 allow_apply=args.allow_apply, password=args.password)
 
 
 def cmd_tui(args) -> int:

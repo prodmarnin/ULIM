@@ -17,7 +17,7 @@ from pathlib import Path
 
 from core.system import run
 from core.topology import Conflict
-from modules.base import BaseModule, CheckResult, FileChange, ModulePlan
+from modules.base import BaseModule, CheckResult, FileChange, ModulePlan, read_text
 
 WG_DIR = Path("/etc/wireguard")
 IFACE = "ulim0"
@@ -34,6 +34,19 @@ def generate_keypair(wg: str = "wg") -> tuple[str, str] | None:
     if public.returncode != 0 or not public.stdout.strip():
         return None
     return private.stdout.strip(), public.stdout.strip()
+
+
+def current_listen_port() -> int | None:
+    """ListenPort из действующего конфига (стабильность между запусками)."""
+    for line in read_text(SERVER_CONF).splitlines():
+        stripped = line.strip()
+        if stripped.startswith("ListenPort"):
+            _, _, value = stripped.partition("=")
+            try:
+                return int(value.strip())
+            except ValueError:
+                return None
+    return None
 
 
 def _read_private(path: Path) -> str:
@@ -113,7 +126,9 @@ class WireguardModule(BaseModule):
             return plan
         server_ip = subnet.network_address + 1
         client_ip = subnet.network_address + 2
-        port = view.free_udp_port(51820)
+        # уже настроенный интерфейс держит свой порт: не выбираем новый,
+        # иначе пиры на другой стороне перестают попадать в endpoint
+        port = current_listen_port() or view.free_udp_port(51820)
         if port is None:
             plan.conflicts.append(Conflict(
                 "no-free-port", "critical",

@@ -1,0 +1,92 @@
+"""Тесты веб-интерфейса ULIM (web/server.py) на локальном сервере."""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from web.server import Handler, load_password
+
+AUTH = "Basic " + base64.b64encode(b"admin:secret").decode()
+
+
+class WebServerTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        Handler.password = "secret"
+        Handler.allow_apply = False
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def _request(self, path: str, auth: str | None = None, method: str = "GET"):
+        request = urllib.request.Request(self.base + path, method=method,
+                                         data=b"" if method == "POST" else None)
+        if auth:
+            request.add_header("Authorization", auth)
+        try:
+            with urllib.request.urlopen(request, timeout=5) as resp:
+                return resp.status, resp.read().decode()
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read().decode()
+
+    def test_401_without_auth(self):
+        self.assertEqual(self._request("/")[0], 401)
+
+    def test_401_with_bad_password(self):
+        bad = "Basic " + base64.b64encode(b"admin:wrong").decode()
+        self.assertEqual(self._request("/", auth=bad)[0], 401)
+
+    def test_index_html(self):
+        code, body = self._request("/", auth=AUTH)
+        self.assertEqual(code, 200)
+        self.assertIn("ULIM", body)
+
+    def test_status_api(self):
+        snapshot = SimpleNamespace(
+            system=SimpleNamespace(hostname="test-host", label="TestOS"),
+            gateways=lambda: ["192.168.1.1"],
+            interfaces={},
+        )
+        topology = SimpleNamespace(conflicts=[])
+        modules = SimpleNamespace(all=lambda: [])
+        with patch("core.context.load_context",
+                   return_value=(snapshot, topology, modules, None)):
+            code, body = self._request("/api/status", auth=AUTH)
+        self.assertEqual(code, 200)
+        data = json.loads(body)
+        self.assertEqual(data["host"], "test-host")
+        self.assertEqual(data["gateways"], ["192.168.1.1"])
+
+    def test_unknown_path_404(self):
+        self.assertEqual(self._request("/nope", auth=AUTH)[0], 404)
+
+    def test_apply_forbidden_without_flag(self):
+        code, _body = self._request("/api/apply/nginx", auth=AUTH, method="POST")
+        self.assertEqual(code, 403)
+
+
+class PasswordTest(unittest.TestCase):
+    def test_env_password(self):
+        with patch.dict(os.environ, {"ULIM_WEB_PASSWORD": "from-env"}):
+            self.assertEqual(load_password(), "from-env")
+
+    def test_explicit_wins(self):
+        self.assertEqual(load_password("direct"), "direct")
+
+
+if __name__ == "__main__":
+    unittest.main()

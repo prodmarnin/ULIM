@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass, field
@@ -35,7 +36,27 @@ class PackageManager:
         return [*self.install, *names]
 
     def file_argv(self, path: str) -> list[str]:
+        # path всегда абсолютный (см. install_file): не может быть опцией «-...»
         return [*self.file_install, path]
+
+
+_INVALID_PKG_CHARS = re.compile(r"[\s\x00-\x1f]")
+
+
+def validate_package_names(names: list[str]) -> str:
+    """Текст ошибки для списка имён пакетов или пустая строка.
+
+    Имя, начинающееся с «-», менеджер пакетов принял бы за опцию
+    (например --allow-unauthenticated), поэтому такие имена отклоняем.
+    """
+    if not names:
+        return "не указаны пакеты"
+    for name in names:
+        if not name or name.startswith("-") or "/" in name or "\\" in name:
+            return f"недопустимое имя пакета: {name!r}"
+        if _INVALID_PKG_CHARS.search(name):
+            return f"недопустимое имя пакета: {name!r}"
+    return ""
 
 
 MANAGERS: tuple[PackageManager, ...] = (
@@ -169,12 +190,41 @@ def installed_version(name: str, manager: PackageManager | None = None) -> str:
     """Версия установленного пакета, если удалось узнать."""
     if _which("rpm"):
         out = _run(["rpm", "-q", "--qf", "%{VERSION}", name], timeout=15)
-        if out.returncode == 0:
+        if out.returncode == 0 and out.stdout.strip():
             return out.stdout.strip()
     if _which("dpkg-query"):
         out = _run(["dpkg-query", "-W", "-f=${Version}", name], timeout=15)
-        if out.returncode == 0:
+        if out.returncode == 0 and out.stdout.strip():
             return out.stdout.strip()
+    if _which("pacman"):
+        out = _run(["pacman", "-Q", name], timeout=15)
+        if out.returncode == 0 and out.stdout.strip():
+            parts = out.stdout.split()
+            return parts[1] if len(parts) >= 2 else out.stdout.strip()
+    if _which("apk"):
+        out = _run(["apk", "info", "-v", name], timeout=15)
+        if out.returncode == 0 and out.stdout.strip():
+            first = out.stdout.strip().splitlines()[0].strip()
+            prefix = name + "-"
+            return first[len(prefix):] if first.startswith(prefix) else first
+    if _which("xbps-query"):
+        out = _run(["xbps-query", "-p", "pkgver", name], timeout=15)
+        if out.returncode == 0 and out.stdout.strip():
+            value = out.stdout.strip()
+            prefix = name + "-"
+            return value[len(prefix):] if value.startswith(prefix) else value
+    if _which("eopkg"):
+        out = _run(["eopkg", "info", name], timeout=15)
+        if out.returncode == 0:
+            for line in out.stdout.splitlines():
+                if line.strip().lower().startswith("version"):
+                    return line.split(":", 1)[-1].strip()
+    if _which("qlist"):
+        out = _run(["qlist", "-Iv", name], timeout=15)
+        if out.returncode == 0 and out.stdout.strip():
+            first = out.stdout.strip().splitlines()[0].strip()
+            prefix = name + "-"
+            return first[len(prefix):] if first.startswith(prefix) else first
     return ""
 
 
@@ -183,6 +233,9 @@ _INDICES_UPDATED: set[str] = set()
 
 def install(names: list[str], *, dry_run: bool = False, manager: PackageManager | None = None) -> tuple[bool, str]:
     """Установить пакеты по именам. (успех, пояснение)."""
+    error = validate_package_names(names)
+    if error:
+        return False, error
     manager = manager or detect_manager()
     if manager is None:
         return False, "менеджер пакетов не найден"
@@ -233,13 +286,22 @@ def install_file(path: str | Path, *, dry_run: bool = False, manager: PackageMan
       .deb без dpkg → alien (если есть) → установка полученного rpm;
       .rpm без rpm-менеджера → rpm -Uvh напрямую.
     """
-    file = Path(path)
+    file = Path(path).expanduser()
     if not file.is_file():
         return False, f"файл не найден: {file}"
+    # Абсолютный путь не может быть принят менеджером за опцию «-...».
+    file = file.resolve()
     suffix = _archive_suffix(file.name)
     manager = manager or detect_manager()
 
-    candidates: list[list[str]] = []
+    deb_package = ""
+    if suffix == ".deb" and _which("dpkg-deb"):
+        out = _run(["dpkg-deb", "-f", str(file), "Package"], timeout=15)
+        if out.returncode == 0:
+            deb_package = out.stdout.strip()
+
+    # (команда, имя пакета для проверки после выполнения; "" — верить коду 0)
+    candidates: list[tuple[list[str], str]] = []
     # apt ставит .deb только при наличии dpkg (Debian/Ubuntu), а .rpm — при наличии rpm
     # (ALT Linux: apt-get поверх RPM-базы). Несовместимое расширение не предлагаем.
     apt_compatible = not (
@@ -251,27 +313,37 @@ def install_file(path: str | Path, *, dry_run: bool = False, manager: PackageMan
         and (suffix in manager.file_exts or not manager.file_exts)
         and manager.file_install and _which(manager.file_install[0])
     ):
-        candidates.append(manager.file_argv(str(file)))
+        candidates.append((manager.file_argv(str(file)), ""))
     if suffix == ".rpm" and _which("rpm"):
-        candidates.append(["rpm", "-Uvh", "--replacepkgs", str(file)])
+        candidates.append((["rpm", "-Uvh", "--replacepkgs", str(file)], ""))
     if suffix == ".deb":
         if _which("dpkg"):
-            candidates.append(["dpkg", "-i", str(file)])
-            if _which("apt-get"):
-                candidates.append(["apt-get", "install", "-f", "-y"])
+            candidates.append((["dpkg", "-i", str(file)], ""))
+            # apt-get install -f возвращает 0 и тогда, когда «починил»
+            # зависимости удалением распакованного пакета — проверяем
+            # фактическую установку по имени пакета.
+            if _which("apt-get") and deb_package:
+                candidates.append((["apt-get", "install", "-f", "-y"], deb_package))
         if _which("alien"):
-            candidates.append(["alien", "-r", str(file)])
+            # alien -r только конвертирует .deb в .rpm и ничего не ставит;
+            # -i устанавливает полученный пакет.
+            candidates.append((["alien", "-r", "-i", str(file)], deb_package))
     if not candidates:
         return False, f"нечем установить {file.name}: нет подходящего менеджера (расширение {suffix})"
 
     if dry_run:
-        return True, f"{DRY}: " + " ; ".join(" ".join(c) for c in candidates)
+        return True, f"{DRY}: " + " ; ".join(" ".join(c[0]) for c in candidates)
     details = []
     errors: list[str] = []
-    for argv in candidates:
+    for argv, verify_pkg in candidates:
         out = _run(argv)
+        ok = out.returncode == 0
         details.append(f"{' '.join(argv)} → код {out.returncode}")
-        if out.returncode == 0:
+        if ok and verify_pkg and not is_installed(verify_pkg, manager):
+            details[-1] += f" (пакет {verify_pkg} так и не установлен)"
+            errors.append(f"после {' '.join(argv)} пакет {verify_pkg} не установлен")
+            continue
+        if ok:
             return True, "; ".join(details)
         errors.append((out.stdout + out.stderr).strip()[-400:])
     # Кандидаты — это цепочка замен, а не взаимоисключающие варианты: `dpkg -i`

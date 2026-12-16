@@ -56,6 +56,8 @@ def _decode_name(data: bytes, offset: int) -> tuple[str, int]:
             return ".".join(labels), next_offset
         length = data[offset]
         if length & 0xC0 == 0xC0:
+            if offset + 2 > len(data):
+                raise ValueError("усечённый указатель DNS-имени")
             pointer = struct.unpack("!H", data[offset:offset + 2])[0] & 0x3FFF
             if not jumped:
                 next_offset = offset + 2
@@ -65,11 +67,15 @@ def _decode_name(data: bytes, offset: int) -> tuple[str, int]:
             seen.add(pointer)
             offset = pointer
             continue
+        if length & 0xC0:
+            raise ValueError("неизвестный тип метки DNS-имени")
         if length == 0:
             if not jumped:
                 next_offset = offset + 1
             return ".".join(labels), next_offset
         offset += 1
+        if offset + length > len(data):
+            raise ValueError("усечённое DNS-имя")
         labels.append(data[offset:offset + length].decode("utf-8", errors="replace"))
         offset += length
 
@@ -83,6 +89,8 @@ def parse_dns_response(data: bytes) -> dict:
     offset = 12
     for _ in range(qdcount):
         _name, offset = _decode_name(data, offset)
+        if offset + 4 > len(data):
+            raise ValueError("усечённая секция вопроса DNS")
         offset += 4
     answers = []
     for _ in range(ancount):
@@ -91,6 +99,8 @@ def parse_dns_response(data: bytes) -> dict:
             break
         rtype, _rclass, _ttl, rdlen = struct.unpack("!HHIH", data[offset:offset + 10])
         offset += 10
+        if offset + rdlen > len(data):
+            break
         rdata = data[offset:offset + rdlen]
         offset += rdlen
         value: str | None = None
@@ -108,11 +118,33 @@ def parse_dns_response(data: bytes) -> dict:
 def dns_query(server: str, name: str, qtype: int = QTYPE_A, timeout: float = 3.0) -> dict:
     """Отправить запрос конкретному DNS-серверу и разобрать ответ."""
     query = build_dns_query(name, qtype)
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.settimeout(timeout)
-        sock.sendto(query, (server, 53))
-        data, _ = sock.recvfrom(4096)
-    return parse_dns_response(data)
+    qid = struct.unpack("!H", query[:2])[0]
+    try:
+        server_ip = ipaddress.ip_address(server)
+        family = socket.AF_INET6 if server_ip.version == 6 else socket.AF_INET
+        target = (server, 53)
+    except ValueError:
+        info = socket.getaddrinfo(server, 53, type=socket.SOCK_DGRAM)[0]
+        family = info[0]
+        target = info[4]
+        server_ip = ipaddress.ip_address(target[0])
+    deadline = time.monotonic() + timeout
+    with socket.socket(family, socket.SOCK_DGRAM) as sock:
+        sock.sendto(query, target)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise socket.timeout("таймаут DNS-ответа")
+            sock.settimeout(remaining)
+            data, addr = sock.recvfrom(4096)
+            try:
+                if ipaddress.ip_address(addr[0]) != server_ip:
+                    continue
+            except ValueError:
+                continue
+            if len(data) < 2 or struct.unpack("!H", data[:2])[0] != qid:
+                continue
+            return parse_dns_response(data)
 
 
 # ------------------------------------------------------------------ проверки
@@ -141,7 +173,8 @@ class ValidationEngine:
         """
         deadline = time.monotonic() + wait
         result = attempt()
-        while not result.ok and time.monotonic() < deadline:
+        # ok=None — проверить нельзя (нет инструмента): повтор не поможет
+        while result.ok is False and time.monotonic() < deadline:
             time.sleep(delay)
             result = attempt()
         return result
@@ -160,6 +193,12 @@ class ValidationEngine:
     def udp_listener(self, port: int, wait: float = 2.5) -> CheckResult:
         def attempt() -> CheckResult:
             out = run(["ss", "-H", "-ulpn"], timeout=5)
+            if out.returncode != 0:
+                # ss нет (код 127) или команда не выполнилась — проверить нельзя
+                return CheckResult(
+                    f"udp/{port} слушается", None,
+                    out.stderr.strip() or f"ss недоступен (код {out.returncode})",
+                )
             for line in out.stdout.splitlines():
                 parts = line.split()
                 # формат iproute2: State Recv-Q Send-Q Local:Port Peer:Port Process
@@ -174,8 +213,10 @@ class ValidationEngine:
         if not which("ping"):
             return CheckResult(f"ping {host}", None, "ping не установлен")
         out = run(["ping", "-c", str(count), "-W", str(int(timeout)), host], timeout=timeout + 2)
+        text = (out.stdout or out.stderr).strip()
+        lines = text.splitlines()
         return CheckResult(f"ping {host}", out.returncode == 0,
-                           (out.stdout or out.stderr).strip().splitlines()[-1] if (out.stdout or out.stderr) else "")
+                           lines[-1] if lines else "")
 
     def route(self, dst: str) -> CheckResult:
         out = run(["ip", "route", "get", dst], timeout=5)
@@ -215,7 +256,7 @@ class ValidationEngine:
     ) -> CheckResult:
         try:
             result = dns_query(server, name, qtype)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, struct.error) as exc:
             return CheckResult(f"DNS {name} @ {server}", False, str(exc))
         values = [a["value"] for a in result["answers"]]
         if allow_nxdomain:

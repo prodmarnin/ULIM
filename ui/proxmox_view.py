@@ -8,7 +8,18 @@ from core.fleet import collect_remote, deploy_module
 from core.inventory import load_inventory
 from core.proxmox import ProxmoxResult, discover_proxmox, format_bytes, match_ssh_node
 from ui.module_menu import draw_module_menu
-from ui.widgets import ask, attr, draw_footer, draw_frame, message, pager, progress_text, safe_addstr, window_offset
+from ui.widgets import (
+    ask,
+    attr,
+    draw_footer,
+    draw_frame,
+    message,
+    pager,
+    progress_text,
+    safe_addstr,
+    suspended_curses,
+    window_offset,
+)
 
 
 def _memory(vm) -> str:
@@ -75,10 +86,8 @@ def draw_proxmox_view(win, modules: list, dry_run: bool, inventory_path: Path,
                         "с адресом гостя и SSH-доступом."
                     ))
                     continue
-                curses.def_prog_mode()
-                curses.endwin()
-                scan = collect_remote(node)
-                curses.reset_prog_mode()
+                with suspended_curses():
+                    scan = collect_remote(node)
                 win.refresh()
                 if not scan.ok or scan.snapshot is None:
                     message(win, f"Не удалось точно обнаружить гостевую систему по SSH:\n\n{scan.error}")
@@ -97,12 +106,10 @@ def draw_proxmox_view(win, modules: list, dry_run: bool, inventory_path: Path,
                     continue
                 results = []
                 for module_id in selected:
-                    curses.def_prog_mode()
-                    curses.endwin()
-                    deployed = deploy_module(
-                        node, project_root, module_id, dry_run=dry_run,
-                    )
-                    curses.reset_prog_mode()
+                    with suspended_curses():
+                        deployed = deploy_module(
+                            node, project_root, module_id, dry_run=dry_run,
+                        )
                     win.refresh()
                     results.append((module_id, deployed))
                     if deployed.returncode != 0:

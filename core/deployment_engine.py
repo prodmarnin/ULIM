@@ -135,7 +135,7 @@ class DeploymentEngine:
 
         try:
             for cs in changesets:
-                self._apply_one(cs, result)
+                self._apply_one(cs, result, system)
         except _TransactionError as exc:
             result.ok = False
             result.messages.append(str(exc))
@@ -163,7 +163,7 @@ class DeploymentEngine:
         return result
 
     # ------------------------------------------------------------------
-    def _apply_one(self, cs: ChangeSet, result: DeploymentResult) -> None:
+    def _apply_one(self, cs: ChangeSet, result: DeploymentResult, system=None) -> None:
         module = cs.module
         mid = module.id
 
@@ -192,6 +192,13 @@ class DeploymentEngine:
         # 3. prepare_apply: то, что возможно только после установки
         files: list[FileChange] = module.prepare_apply(cs.plan)
         cs.plan.files = files
+        if not self.dry_run and module.service and system is not None and not system.initialized_systemd:
+            # Часть модулей узнаёт имя юнита только в prepare_apply (после
+            # установки пакета): не даём дойти до записи файлов и systemctl.
+            raise _TransactionError(
+                f"{mid}: компонент требует systemd ({module.service}), "
+                f"а система {system.label} без запущенного systemd"
+            )
         if not self.dry_run:
             # Часть валидаторов (nft, nginx, named и др.) не может проверить
             # конфиг до установки пакета. Повторяем проверку после установки.

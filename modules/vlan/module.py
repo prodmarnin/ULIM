@@ -9,12 +9,23 @@
 from __future__ import annotations
 
 import ipaddress
+import re
+import shlex
 
 from modules.base import BaseModule, CheckResult, FileChange, ModulePlan
 
 HEADER = "# Управляется ULIM (linux-infra-manager). Не редактировать вручную.\n"
 SCRIPT = "/usr/local/sbin/ulim-vlan.sh"
 UNIT = "/etc/systemd/system/ulim-vlan.service"
+# Имя интерфейса Linux (IFNAMSIZ-1), без пробелов, '/' и метасимволов:
+# значение попадает в shell-скрипт, который systemd выполняет от root.
+IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,15}$")
+
+
+def valid_iface(name: str) -> bool:
+    if not name or name in (".", "..") or name.startswith("-"):
+        return False
+    return bool(IFACE_RE.match(name))
 
 
 def parse_ids(text: str) -> list[int]:
@@ -72,15 +83,29 @@ class VlanModule(BaseModule):
         addresses = parse_addresses(plan.settings.get("addresses", ""))
         if not parent or not ids:
             return []
+        if not valid_iface(parent):
+            warning = (
+                f"Некорректное имя родительского интерфейса {parent!r}: "
+                "допустимы только [A-Za-z0-9_.:-], до 15 символов"
+            )
+            if warning not in plan.warnings:
+                plan.warnings.append(warning)
+            return []
         lines = []
         for vid in ids:
             iface = f"{parent}.{vid}"
-            lines.append(f"ip link show {iface} >/dev/null 2>&1 || ip link add link {parent} name {iface} type vlan id {vid}")
-            lines.append(f"ip link set {iface} up")
+            qparent = shlex.quote(parent)
+            qiface = shlex.quote(iface)
+            lines.append(
+                f"ip link show {qiface} >/dev/null 2>&1 || "
+                f"ip link add link {qparent} name {qiface} type vlan id {vid}"
+            )
+            lines.append(f"ip link set {qiface} up")
             if vid in addresses:
-                lines.append(f"ip addr replace {addresses[vid]} dev {iface}")
+                lines.append(f"ip addr replace {shlex.quote(addresses[vid])} dev {qiface}")
         body = "\n".join("    " + line for line in lines)
         down_ids = " ".join(str(v) for v in ids)
+        qparent = shlex.quote(parent)
         script = f"""#!/bin/sh
 {HEADER}set -e
 case "$1" in
@@ -88,7 +113,7 @@ up)
 {body}
     ;;
 down)
-    for i in {down_ids}; do ip link del {parent}.$i 2>/dev/null || true; done
+    for i in {down_ids}; do ip link del {qparent}.$i 2>/dev/null || true; done
     ;;
 esac
 """

@@ -158,7 +158,7 @@ def _web() -> None:
     global _WEB_SERVER
     import webbrowser
 
-    from web.server import PASSWORD_FILE, start_background
+    from web.server import PASSWORD_FILE, load_password, start_background
 
     if _WEB_SERVER is None:
         try:
@@ -167,7 +167,7 @@ def _web() -> None:
             print(f"Не удалось запустить веб-версию: {exc}")
             return
     url = "http://127.0.0.1:9090/"
-    print(f"Веб-версия: {url} (admin, пароль: {PASSWORD_FILE})")
+    print(f"Веб-версия: {url} (admin, пароль: {load_password()}; файл: {PASSWORD_FILE})")
     if not webbrowser.open(url):
         print("Браузер открыть не удалось: откройте адрес вручную.")
 

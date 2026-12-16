@@ -46,6 +46,7 @@ from ui.widgets import (
     pager,
     progress_text,
     safe_addstr,
+    suspended_curses,
     window_offset,
 )
 
@@ -326,7 +327,7 @@ class App:
         import time
         import webbrowser
 
-        from web.server import PASSWORD_FILE
+        from web.server import PASSWORD_FILE, load_password
 
         url = "http://127.0.0.1:9090/"
 
@@ -338,8 +339,19 @@ class App:
                 return False
 
         if not port_open():
-            log_path = "/tmp/ulim-web.log"
-            with open(log_path, "ab") as log_file:
+            # Предсказуемый /tmp/ulim-web.log под root — путь для symlink-атаки;
+            # пишем в пользовательский кэш-каталог 0700 без следования ссылкам.
+            cache_dir = Path.home() / ".cache" / "ulim"
+            log_path = cache_dir / "web.log"
+            try:
+                cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                os.chmod(cache_dir, 0o700)
+                flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(str(log_path), flags, 0o600)
+            except OSError as exc:
+                message(self.win, f"Не удалось открыть лог веб-версии {log_path}: {exc}")
+                return
+            with os.fdopen(fd, "ab") as log_file:
                 subprocess.Popen(
                     [sys.executable, str(self.project_root / "bin" / "ulim"),
                      "web", "--port", "9090"],
@@ -354,10 +366,12 @@ class App:
                 message(self.win, f"Веб-версия не поднялась за 5 с: смотрите {log_path}")
                 return
         opened = webbrowser.open(url)
+        password = load_password()
         message(
             self.win,
             f"Веб-версия: {url}\n"
-            f"Пользователь: admin, пароль: {PASSWORD_FILE}\n"
+            f"Пользователь: admin, пароль: {password}\n"
+            f"(пароль также в {PASSWORD_FILE}; если задан ULIM_WEB_PASSWORD — действует он)\n"
             + ("Браузер открыт." if opened else "Браузер открыть не удалось: откройте адрес вручную."),
         )
 
@@ -380,10 +394,8 @@ class App:
         self.apply_changesets(changesets)
 
     def apply_changesets(self, changesets) -> None:
-        curses.def_prog_mode()
-        curses.endwin()
         result = None
-        try:
+        with suspended_curses():
             engine = DeploymentEngine(
                 BackupManager(),
                 ValidationEngine(),
@@ -391,9 +403,7 @@ class App:
                 dry_run=self.dry_run,
             )
             result = engine.apply(changesets, confirm=lambda text: True)
-        finally:
-            curses.reset_prog_mode()
-            self.win.refresh()
+        self.win.refresh()
         # При исключении внутри apply() result не определён: раньше это давало
         # UnboundLocalError, который прятал настоящую ошибку.
         if result is not None:
@@ -463,11 +473,9 @@ class App:
                     continue
                 if not ask(self.win, f"systemctl {action} {module.service}?"):
                     continue
-                curses.def_prog_mode()
-                curses.endwin()
-                out = run(["systemctl", action, module.service], timeout=120)
-                module.invalidate_status()  # состояние службы изменилось
-                curses.reset_prog_mode()
+                with suspended_curses():
+                    out = run(["systemctl", action, module.service], timeout=120)
+                    module.invalidate_status()  # состояние службы изменилось
                 self.win.refresh()
                 message(
                     self.win,

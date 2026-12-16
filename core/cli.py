@@ -34,7 +34,7 @@ from core.network_discovery import Snapshot
 from core.remote import RemoteHost
 from core.state import StateStore
 from core.system import is_root
-from core.topology import Topology
+from core.topology import Conflict, Topology
 from core.validation_engine import ValidationEngine
 
 
@@ -201,26 +201,237 @@ def _coerce(value: str):
         return value
 
 
-def _apply_settings(changesets: list[ChangeSet], pairs: list[str] | None) -> None:
-    """--set module:key=value: правка плана и его пересборка."""
+def _parse_set_pairs(module_ids: list[str], pairs: list[str] | None) -> dict[str, dict]:
+    """Разобрать --set module:key=value в {module_id: {key: значение}}."""
+    overrides: dict[str, dict] = {}
     for pair in pairs or []:
         module_id, _, kv = pair.partition(":")
         key, _, value = kv.partition("=")
         if not module_id or not key:
             raise SystemExit(f"неверный --set: {pair} (нужно module:key=value)")
-        found = False
-        for cs in changesets:
-            if cs.module_id != module_id:
-                continue
-            found = True
-            cs.plan.settings[key] = _coerce(value)
-            cs.files = cs.module.reconfigure(cs.plan)
-            # reconfigure у части модулей не обновляет plan.files, а
-            # prepare_apply отдаёт именно plan.files: синхронизируем здесь.
-            cs.plan.files = cs.files
-            cs.commands = cs.plan.commands
-        if not found:
+        if module_id not in module_ids:
             raise SystemExit(f"--set: модуль {module_id!r} не выбран")
+        overrides.setdefault(module_id, {})[key] = _coerce(value)
+    return overrides
+
+
+def _apply_settings_plain(changesets: list[ChangeSet], overrides: dict[str, dict]) -> None:
+    """Точечная правка планов без доступа к движку (совместимый путь)."""
+    for cs in changesets:
+        module_overrides = overrides.get(cs.module_id)
+        if not module_overrides:
+            continue
+        cs.plan.settings.update(module_overrides)
+        cs.files = cs.module.reconfigure(cs.plan)
+        # reconfigure у части модулей не обновляет plan.files, а
+        # prepare_apply отдаёт именно plan.files: синхронизируем здесь.
+        cs.plan.files = cs.files
+        cs.commands = cs.plan.commands
+
+
+# Ключи настроек с портом и протокол по умолчанию. Используются для
+# пересчёта planned_ports и проверки --set-портов после анализа.
+_PORT_SETTING_PROTO = (
+    ("port", "tcp"),
+    ("frontend_port", "tcp"),
+    ("listen_port", "udp"),
+)
+
+
+def _int_port(value) -> int | None:
+    try:
+        port = int(value)
+    except (TypeError, ValueError):
+        return None
+    if 1 <= port <= 65535:
+        return port
+    return None
+
+
+def _sync_planned_ports_setting(plan, old_settings: dict, module_overrides: dict) -> None:
+    """Обновить plan.settings['planned_ports'] после --set порта.
+
+    analyze() заполняет planned_ports для исходного порта (haproxy, sshd);
+    после --set значение в настройках меняется, и старый порт не должен
+    оставаться в плане и в правилах firewall-модулей.
+    """
+    planned = plan.settings.get("planned_ports")
+    if not isinstance(planned, list):
+        return
+    replacements = {}
+    for key, _proto in _PORT_SETTING_PROTO:
+        if key in module_overrides:
+            replacements[old_settings.get(key)] = module_overrides[key]
+    if not replacements:
+        return
+    updated = []
+    for item in planned:
+        if isinstance(item, (list, tuple)) and len(item) == 2:
+            proto, port = item
+            if port in replacements:
+                port = replacements[port]
+            updated.append([proto, port])
+        else:
+            updated.append(item)
+    plan.settings["planned_ports"] = updated
+
+
+def _effective_ports(cs: ChangeSet) -> set[tuple[str, int]]:
+    """Порты модуля с учётом настроек плана (включая изменённые --set)."""
+    ports: set[tuple[str, int]] = {(proto, port) for port, proto in cs.module.ports}
+    settings = cs.plan.settings
+    for key, proto in _PORT_SETTING_PROTO:
+        if key not in settings:
+            continue
+        port = _int_port(settings[key])
+        if port is not None:
+            ports.add((proto, port))
+    for item in settings.get("planned_ports") or []:
+        try:
+            proto, port = item
+        except (TypeError, ValueError):
+            continue
+        port = _int_port(port)
+        if port is not None:
+            ports.add((str(proto), port))
+    return ports
+
+
+def _validate_overridden_ports(
+    cs: ChangeSet,
+    changesets: list[ChangeSet],
+    view,
+    module_overrides: dict,
+) -> None:
+    """Проверить порты, изменённые через --set, на занятость и пересечения.
+
+    analyze() проверяет только выбранные им значения, поэтому --set
+    haproxy:frontend_port=... или nginx:port=... иначе обходил проверку
+    занятости и межмодульные конфликты.
+    """
+    if not module_overrides:
+        return
+    module = cs.module
+    own_names = {module.id.lower()}
+    service = (module.service or "").split("@")[0].lower()
+    if service:
+        own_names.add(service)
+    for key, proto in _PORT_SETTING_PROTO:
+        if key not in module_overrides:
+            continue
+        port = _int_port(module_overrides[key])
+        if port is None:
+            continue
+        known = " ".join(getattr(c, "message", "") for c in cs.plan.conflicts)
+        if f"{proto}/{port}" in known or f"{port}/{proto}" in known:
+            continue
+        owner = view.port_owner(port, proto)
+        if owner:
+            low_owner = str(owner).lower()
+            own = any(name and name in low_owner for name in own_names)
+            if not own:
+                cs.plan.conflicts.append(Conflict(
+                    kind="port-conflict",
+                    severity="critical",
+                    message=f"{proto}/{port} занят ({owner}): конфликт с --set {key}",
+                    nodes=[module.id],
+                ))
+                continue
+        for other in changesets:
+            if other.module_id == cs.module_id:
+                continue
+            if (proto, port) in _effective_ports(other):
+                cs.plan.conflicts.append(Conflict(
+                    kind="port-conflict",
+                    severity="critical",
+                    message=(
+                        f"Порт {proto}/{port} нужен и {other.module_id}, и {cs.module_id}: "
+                        "выберите один из модулей"
+                    ),
+                    nodes=[other.module_id, cs.module_id],
+                ))
+                break
+
+
+def _rebuild_changesets(
+    engine, changesets: list[ChangeSet], overrides: dict[str, dict],
+) -> list[ChangeSet]:
+    """Заново построить план с учётом --set.
+
+    Повторяет порядок ConfigurationEngine.build (analyze → render →
+    planned_ports → второй проход consumes_planned_ports → межмодульные
+    конфликты), но после analyze применяет --set и вызывает reconfigure:
+    так пересчитываются производные настройки, конфликты и предупреждения.
+    """
+    view = engine.view
+    ordered = [cs.module_id for cs in changesets]
+    modules = {cs.module_id: cs.module for cs in changesets}
+    planned_ports: dict[tuple[str, int], str] = {}
+
+    def plan_module(module_id: str) -> ChangeSet:
+        module = modules[module_id]
+        view.planned_ports = dict(planned_ports)
+        plan = module.analyze(view)
+        plan.topology_fingerprint = view.topology.fingerprint
+        module_overrides = overrides.get(module_id)
+        if module_overrides:
+            old_settings = dict(plan.settings)
+            plan.settings.update(module_overrides)
+            _sync_planned_ports_setting(plan, old_settings, module_overrides)
+            files = module.reconfigure(plan)
+            plan.files = files
+        else:
+            files = module.render(plan)
+            plan.files = files
+        plan.packages = module.packages_for()
+        for port, proto in module.ports:
+            planned_ports[(proto, port)] = module_id
+        listen = plan.settings.get("listen_port")
+        if listen:
+            listen_port = _int_port(listen)
+            if listen_port is not None:
+                planned_ports[("udp", listen_port)] = module_id
+        for item in plan.settings.get("planned_ports") or []:
+            try:
+                proto, port = item
+            except (TypeError, ValueError):
+                continue
+            port_value = _int_port(port)
+            if port_value is not None:
+                planned_ports[(str(proto), port_value)] = module_id
+        cs = ChangeSet(module=module, plan=plan, files=files, commands=plan.commands)
+        return cs
+
+    built = {}
+    for module_id in ordered:
+        built[module_id] = plan_module(module_id)
+    for module_id in ordered:
+        if built[module_id].module.consumes_planned_ports:
+            built[module_id] = plan_module(module_id)
+    result = [built[module_id] for module_id in ordered]
+    cross = getattr(engine, "_cross_conflicts", None)
+    if cross is not None:
+        cross(result)
+    for cs in result:
+        _validate_overridden_ports(cs, result, view, overrides.get(cs.module_id) or {})
+    return result
+
+
+def _apply_settings(
+    changesets: list[ChangeSet],
+    pairs: list[str] | None,
+    engine=None,
+) -> None:
+    """--set module:key=value: правка плана и пересборка анализа."""
+    if not pairs:
+        return
+    overrides = _parse_set_pairs([cs.module_id for cs in changesets], pairs)
+    if not overrides:
+        return
+    if engine is None:
+        _apply_settings_plain(changesets, overrides)
+        return
+    changesets[:] = _rebuild_changesets(engine, changesets, overrides)
 
 
 # ------------------------------------------------------------------ команды
@@ -372,7 +583,7 @@ def _build(args) -> list[ChangeSet]:
     _snapshot, _topology, modules, view = load_context()
     engine = ConfigurationEngine(modules, view)
     changesets = engine.build(args.modules)
-    _apply_settings(changesets, getattr(args, "set", None))
+    _apply_settings(changesets, getattr(args, "set", None), engine=engine)
     return changesets
 
 
@@ -496,9 +707,21 @@ def cmd_services(args) -> int:
     return 0
 
 
+def _log_nonempty(path: Path) -> bool:
+    """Есть ли в логе хоть что-то: файл, созданный этим запуском, пуст."""
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
 def cmd_logs(args) -> int:
     log_dir = DEFAULT_LOG_DIR
     files = sorted(log_dir.glob("*.log")) if log_dir.is_dir() else []
+    # setup_logging() при каждом запуске создаёт новый пустой
+    # YYYYMMDD-HHMMSS-ulim.log: он новее предыдущего, но показывать в нём
+    # нечего. Берём последний непустой лог.
+    files = [path for path in files if _log_nonempty(path)]
     if not files:
         print(f"логов нет в {log_dir} (запускали ли ulim с правами?)")
         return 1
@@ -684,8 +907,12 @@ def cmd_tui(args) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    setup_logging(verbose=getattr(args, "verbose", False))
-    if not getattr(args, "command", None):
+    command = getattr(args, "command", None)
+    # Команда logs читает уже существующие логи: не создаём для неё новый
+    # пустой файл лога (иначе последний лог всегда оказывался этим файлом).
+    if command != "logs":
+        setup_logging(verbose=getattr(args, "verbose", False))
+    if not command:
         return cmd_tui(args)
     return args.func(args)
 

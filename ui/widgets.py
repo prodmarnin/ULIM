@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import curses
+from contextlib import contextmanager
 from typing import Callable, Tuple, Union
 
 # имя стиля → номер цветовой пары (заполняется в init_theme)
@@ -27,12 +28,16 @@ _NEXT_PAIR = 1
 def _add(name: str, fg: int, bg: int = -1) -> None:
     """Зарегистрировать цветовую пару под именем стиля."""
     global _NEXT_PAIR
-    try:
-        curses.init_pair(_NEXT_PAIR, fg, bg)
-    except curses.error:
-        return
-    THEME[name] = _NEXT_PAIR
+    pair = _NEXT_PAIR
+    # Номер занимаем всегда: при исчерпании COLOR_PAIRS нельзя долбить один
+    # и тот же номер — иначе все следующие стили тоже падают и остаются без цвета.
     _NEXT_PAIR += 1
+    try:
+        curses.init_pair(pair, fg, bg)
+    except curses.error:
+        THEME[name] = 0
+        return
+    THEME[name] = pair
 
 
 def init_theme() -> None:
@@ -40,13 +45,14 @@ def init_theme() -> None:
     global _THEME_READY, _COLOR_256
     if _THEME_READY:
         return
-    _THEME_READY = True
     if not curses.has_colors():
+        _THEME_READY = True
         return
     try:
         curses.start_color()
         curses.use_default_colors()
     except curses.error:
+        # не отмечаем тему готовой: при повторном вызове можно попробовать снова
         return
     _COLOR_256 = curses.COLORS >= 256
     if _COLOR_256:
@@ -86,6 +92,22 @@ def init_theme() -> None:
         _add("head", curses.COLOR_CYAN)
         _add("sel", curses.COLOR_BLACK, curses.COLOR_CYAN)
         _add("sel_accent", curses.COLOR_BLUE, curses.COLOR_CYAN)
+    _THEME_READY = True
+
+
+@contextmanager
+def suspended_curses():
+    """Временно выйти из curses на время внешней команды/скана.
+
+    При любом исключении экран всё равно возвращается в программный режим,
+    иначе TUI остаётся на разобранном терминале и не может показать ошибку.
+    """
+    curses.def_prog_mode()
+    curses.endwin()
+    try:
+        yield
+    finally:
+        curses.reset_prog_mode()
 
 
 def attr(style: str = "", extra: int = 0) -> int:

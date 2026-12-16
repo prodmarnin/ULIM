@@ -165,7 +165,16 @@ def discover_network(snapshot: Snapshot, *, max_hosts: int = 4096,
                 for address in targets
             }
             done, pending = concurrent.futures.wait(futures, timeout=max(0.1, timeout))
-            for future in done:
+            for future in futures:
+                future.cancel()
+            # cancel_futures у shutdown() появился только в Python 3.9:
+            # отменяем ожидающие задачи вручную. wait=True дожидается уже
+            # запущенных проверок (у них короткие таймауты), чтобы не
+            # оставлять потоки и дочерние ping после возврата.
+            pool.shutdown(wait=True)
+            for future in futures:
+                if future.cancelled():
+                    continue
                 try:
                     host = future.result()
                 except Exception:
@@ -176,9 +185,6 @@ def discover_network(snapshot: Snapshot, *, max_hosts: int = 4096,
                 result.warnings.append(
                     f"сканирование прервано по таймауту; не завершено целей: {len(pending)}"
                 )
-                for future in pending:
-                    future.cancel()
-            pool.shutdown(wait=False, cancel_futures=True)
 
     # Устройства из ARP/NDP добавляем отдельно и не объявляем доступными,
     # если активные проверки не получили на них ответ.

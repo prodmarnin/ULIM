@@ -30,6 +30,8 @@ class BackupEntry:
     sha256: str
     existed: bool
     mode: int | None = None
+    uid: int | None = None
+    gid: int | None = None
 
 
 @dataclass
@@ -126,12 +128,15 @@ class BackupManager:
         existed = src.exists()
         if existed and not (src.is_file() or src.is_dir()):
             raise OSError(f"неподдерживаемый тип файла для бэкапа: {src}")
+        stat = src.stat() if existed else None
         entry = BackupEntry(
             original=str(src),
             backup="",
             sha256=sha256_file(src) if existed and src.is_file() else "",
             existed=existed,
-            mode=(src.stat().st_mode & 0o7777) if existed else None,
+            mode=(stat.st_mode & 0o7777) if stat is not None else None,
+            uid=(stat.st_uid) if stat is not None else None,
+            gid=(stat.st_gid) if stat is not None else None,
         )
         if existed:
             dest = self._copy_target(src)
@@ -153,11 +158,22 @@ class BackupManager:
     def write(self, path: str | Path, content: str, mode: int = 0o644) -> bool:
         """Записать файл атомарно (с копией). False, если содержимое то же."""
         dest = Path(path).resolve(strict=False)
+        old_stat = None
         if dest.is_file():
             old = dest.read_text(encoding="utf-8", errors="replace")
             if old == content:
+                # Содержимое то же, но права могли быть неверными (например,
+                # секрет остался 0644 вместо 0600) — приводим режим к цели.
+                try:
+                    current = dest.stat().st_mode & 0o7777
+                    if current != mode:
+                        os.chmod(dest, mode)
+                        log.info("права %s: %04o → %04o", dest, current, mode)
+                except OSError as exc:
+                    log.warning("не удалось изменить права %s: %s", dest, exc)
                 log.info("без изменений: %s", dest)
                 return False
+            old_stat = dest.stat()
         self.backup(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=f".{dest.name}.", dir=str(dest.parent))
@@ -166,6 +182,13 @@ class BackupManager:
                 fh.write(content)
                 fh.flush()
                 os.fsync(fh.fileno())
+            # os.replace создаёт файл с владельцем текущего процесса
+            # (обычно root:root); сохраняем владельца существующего конфига.
+            if old_stat is not None:
+                try:
+                    os.chown(tmp, old_stat.st_uid, old_stat.st_gid)
+                except OSError:
+                    pass
             os.chmod(tmp, mode)
             os.replace(tmp, dest)
             dir_fd = os.open(dest.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
@@ -202,6 +225,11 @@ class BackupManager:
                     shutil.copytree(src, dest)
                 else:
                     shutil.copy2(src, dest)
+                if entry.uid is not None and entry.gid is not None:
+                    try:
+                        os.chown(dest, entry.uid, entry.gid)
+                    except OSError:
+                        pass
                 if entry.mode is not None:
                     os.chmod(dest, entry.mode)
             except OSError as exc:  # откат не должен падать на полпути

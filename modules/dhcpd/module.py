@@ -9,6 +9,7 @@ import ipaddress
 import tempfile
 from pathlib import Path
 
+from core.system import is_debian_family
 from core.topology import Conflict
 from modules.base import BaseModule, CheckResult, FileChange, ModulePlan, find_free_range
 
@@ -32,6 +33,13 @@ class DhcpdModule(BaseModule):
     ports = [(67, "udp")]
     conflicts = ["dnsmasq"]
     topology_keys = ["subnets", "gateways", "ports", "dhcp"]
+
+    def __init__(self):
+        # Debian/Ubuntu: юнит isc-dhcp-server, Fedora/ALT: dhcpd.
+        if is_debian_family():
+            self.service = self.detect_service("isc-dhcp-server", "dhcpd")
+        else:
+            self.service = self.detect_service("dhcpd", "isc-dhcp-server")
 
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
         plan = ModulePlan(self.id, self.title)
@@ -117,4 +125,4 @@ subnet {s['subnet'].split('/')[0]} netmask {s['netmask']} {{
         from core.validation_engine import ValidationEngine
 
         validator = ValidationEngine()
-        return [validator.service("dhcpd"), validator.udp_listener(67)]
+        return [validator.service(self.service), validator.udp_listener(67)]

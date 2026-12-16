@@ -160,7 +160,9 @@ def _discover_api(url: str, token_id: str, token_secret: str, ca_file: str,
         try:
             return ProxmoxResult("API Proxmox", error=f"HTTP {exc.code}: проверьте URL и права токена")
         finally:
-            exc.close()
+            # на 3.8 close() у HTTPError без fp падает KeyError
+            if getattr(exc, "fp", None) is not None:
+                exc.close()
     except (URLError, OSError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
         log.warning("ошибка обращения к API Proxmox: %s", type(exc).__name__)
         return ProxmoxResult("API Proxmox", error=f"ошибка API: {type(exc).__name__}: {exc}")

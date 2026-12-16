@@ -17,6 +17,7 @@
 """
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass, field
@@ -174,17 +175,62 @@ class ModuleStatus:
 def merge_managed_block(original: str, module_id: str, block: str) -> str:
     """Вставить/заменить блок ULIM между маркерами в чужом конфиге.
 
-    Маркеры: "# BEGIN ULIM <id>" и "# END ULIM <id>". Остальное содержимое
-    файла сохраняется байт в байт.
+    Маркеры — отдельные строки целиком: "# BEGIN ULIM <id>" и
+    "# END ULIM <id>" (поиск только по точному совпадению строки, чтобы
+    идентификаторы-префиксы вроде samba/samba-dc не пересекались). Маркеры
+    должны быть в единственном экземпляре и в правильном порядке. Если
+    разметка битая (дубликаты, нет пары, END раньше BEGIN), испорченные
+    блоки и одиночные маркеры этого id убираются, а целый блок дописывается
+    в конец: чужое содержимое файла сохраняется.
     """
     begin = f"# BEGIN ULIM {module_id}"
     end = f"# END ULIM {module_id}"
-    if begin in original and end in original:
-        pre = original.split(begin, 1)[0]
-        post = original.split(end, 1)[1]
+    begin_re = re.compile(rf"^{re.escape(begin)}[ \t]*$")
+    end_re = re.compile(rf"^{re.escape(end)}[ \t]*$")
+
+    def marker(line: str) -> str:
+        body = line.rstrip("\r\n")
+        if begin_re.match(body):
+            return "begin"
+        if end_re.match(body):
+            return "end"
+        return ""
+
+    lines = original.splitlines(keepends=True)
+    kinds = [marker(line) for line in lines]
+    begins = [i for i, kind in enumerate(kinds) if kind == "begin"]
+    ends = [i for i, kind in enumerate(kinds) if kind == "end"]
+    if len(begins) == 1 and len(ends) == 1 and begins[0] < ends[0]:
+        pre = "".join(lines[:begins[0]])
+        last = lines[ends[0]]
+        if last.endswith("\r\n"):
+            ending = "\r\n"
+        elif last.endswith("\n"):
+            ending = "\n"
+        else:
+            ending = ""
+        post = ending + "".join(lines[ends[0] + 1:])
         return pre + begin + "\n" + block.rstrip() + "\n" + end + post
-    sep = "" if (not original or original.endswith("\n")) else "\n"
-    return original + sep + begin + "\n" + block.rstrip() + "\n" + end + "\n"
+
+    # Битая разметка: вырезаем целые пары маркеров и одиночные маркеры этого
+    # id, остальное содержимое оставляем как есть. END закрывает ближайший
+    # незакрытый BEGIN (стек), поэтому вложенный/дублированный BEGIN не
+    # вырезает чужой фрагмент между маркерами.
+    remove: set[int] = set()
+    stack: list[int] = []
+    for index, kind in enumerate(kinds):
+        if kind == "begin":
+            stack.append(index)
+        elif kind == "end":
+            if stack:
+                start = stack.pop()
+                remove.update(range(start, index + 1))
+            else:
+                remove.add(index)
+    remove.update(stack)
+    rest = "".join(line for i, line in enumerate(lines) if i not in remove)
+    sep = "" if (not rest or rest.endswith("\n")) else "\n"
+    return rest + sep + begin + "\n" + block.rstrip() + "\n" + end + "\n"
 
 
 def read_text(path: str) -> str:
@@ -215,6 +261,7 @@ _DISTRO_PREFERRED_SERVICES: dict[str, list[str]] = {
         "redis-server",
         "smbd",
         "ssh",
+        "isc-dhcp-server",
     ],
     "redhat": [
         "named",
@@ -386,5 +433,6 @@ class BaseModule:
         return shutil.which(name)
 
     @staticmethod
-    def run(args: list[str], timeout: float = 15.0) -> subprocess.CompletedProcess:
-        return run(args, timeout=timeout)
+    def run(args: list[str], timeout: float = 15.0,
+            input_text: str | None = None) -> subprocess.CompletedProcess:
+        return run(args, timeout=timeout, input_text=input_text)

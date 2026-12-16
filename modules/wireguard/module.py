@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 import tempfile
 from pathlib import Path
 
@@ -23,6 +24,16 @@ WG_DIR = Path("/etc/wireguard")
 IFACE = "ulim0"
 SERVER_CONF = "/etc/wireguard/ulim0.conf"
 HEADER = "# Управляется ULIM (linux-infra-manager). Не редактировать вручную.\n"
+HOSTNAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,253}$")
+
+
+def valid_hostname(name: str) -> bool:
+    """Безопасное имя узла для пути clients/<hostname>.conf."""
+    if not name or len(name) > 253:
+        return False
+    if name in (".", "..") or ".." in name:
+        return False
+    return bool(HOSTNAME_RE.match(name))
 
 
 def generate_keypair(wg: str = "wg") -> tuple[str, str] | None:
@@ -49,16 +60,49 @@ def current_listen_port() -> int | None:
     return None
 
 
+def current_subnet() -> ipaddress.IPv4Network | None:
+    """IPv4-подсеть из Address действующего конфига (стабильность между запусками).
+
+    Своя VPN-подсеть уже видна в used_networks() после первого применения;
+    повторный free_subnet() выбирал следующую /24 и перезаписывал адреса
+    сервера/клиента, ломая пиров. Поэтому существующий Address сохраняем.
+    """
+    for line in read_text(SERVER_CONF).splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, _, value = stripped.partition("=")
+        if key.strip().lower() != "address":
+            continue
+        for item in value.split(","):
+            try:
+                iface = ipaddress.ip_interface(item.strip())
+            except ValueError:
+                continue
+            if iface.version == 4:
+                return iface.network
+    return None
+
+
 def _read_private(path: Path) -> str:
     """Приватный ключ из секции [Interface] конфига (или пусто)."""
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
-    for line in text.splitlines():
-        line = line.strip()
-        if line.startswith("PrivateKey"):
-            return line.split("=", 1)[1].strip()
+    section = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip().lower()
+            continue
+        if "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        if key.strip() == "PrivateKey" and section in ("", "interface"):
+            return value.strip()
     return ""
 
 
@@ -118,7 +162,8 @@ class WireguardModule(BaseModule):
 
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
         plan = ModulePlan(self.id, self.title)
-        subnet = view.free_subnet("10.66.0.0/16", 24)
+        existing = current_subnet()
+        subnet = existing or view.free_subnet("10.66.0.0/16", 24)
         if subnet is None:
             plan.conflicts.append(Conflict(
                 "no-free-subnet", "critical", "Нет свободной VPN-подсети /24 в 10.66.0.0/16",
@@ -140,6 +185,13 @@ class WireguardModule(BaseModule):
         if primary:
             v4 = [a for a in primary.ipv4() if a.scope == "global"]
             endpoint = v4[0].address if v4 else ""
+        hostname = view.snapshot.system.hostname or "client"
+        if not valid_hostname(hostname):
+            plan.warnings.append(
+                f"Некорректное имя узла {hostname!r}: для файла клиента "
+                "используется 'client'"
+            )
+            hostname = "client"
         plan.settings.update({
             "interface": IFACE,
             "subnet": str(subnet),
@@ -147,9 +199,12 @@ class WireguardModule(BaseModule):
             "client_ip": str(client_ip),
             "listen_port": port,
             "endpoint": endpoint,
-            "hostname": view.snapshot.system.hostname or "client",
+            "hostname": hostname,
         })
-        plan.notes.append(f"VPN-подсеть: {subnet} (свободна, не пересекается с локальными сетями)")
+        if existing is not None:
+            plan.notes.append(f"VPN-подсеть: {subnet} (из существующего конфига)")
+        else:
+            plan.notes.append(f"VPN-подсеть: {subnet} (свободна, не пересекается с локальными сетями)")
         plan.notes.append(f"UDP-порт: {port}")
         if endpoint:
             plan.notes.append(f"Endpoint клиентов: {endpoint}:{port}")
@@ -184,9 +239,17 @@ class WireguardModule(BaseModule):
         s = plan.settings
         if "subnet" not in s or s.get("keys_pending"):
             return []
+        client_name = str(s.get("hostname") or "")
+        if not valid_hostname(client_name):
+            warning = (
+                f"Некорректное имя узла {client_name!r}: конфиги WireGuard "
+                "не формируются (нужны буквы/цифры/./-/_ без '/' и '..')"
+            )
+            if warning not in plan.warnings:
+                plan.warnings.append(warning)
+            return []
         subnet = s["subnet"]
         prefix = ipaddress.ip_network(subnet, strict=False).prefixlen
-        client_name = f"{s['hostname']}"
         # Дополнительный пир (связка двух роутеров/офисов): задаётся явно
         # --set wireguard:peer_public_key=... [peer_endpoint=...] [peer_allowed_ips=...]
         peer_block = ""
@@ -308,9 +371,18 @@ WantedBy=multi-user.target
         wg = self.tool("wg")
         if not wg:
             return plan.files
+        hostname = str(plan.settings.get("hostname") or "")
+        if not valid_hostname(hostname):
+            warning = (
+                f"Некорректное имя узла {hostname!r}: конфиги WireGuard "
+                "не формируются"
+            )
+            if warning not in plan.warnings:
+                plan.warnings.append(warning)
+            return plan.files
         plan.settings.pop("keys_pending", None)
         server_keys = _pair_for_side(wg, Path(SERVER_CONF))
-        client_conf = WG_DIR / "clients" / f"{plan.settings['hostname']}.conf"
+        client_conf = WG_DIR / "clients" / f"{hostname}.conf"
         client_keys = _pair_for_side(wg, client_conf)
         if not server_keys or not client_keys:
             return plan.files

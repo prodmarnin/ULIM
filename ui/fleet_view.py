@@ -21,6 +21,7 @@ from ui.widgets import (
     pager,
     progress_text,
     safe_addstr,
+    suspended_curses,
     window_offset,
 )
 
@@ -81,10 +82,8 @@ def draw_fleet_menu(
         elif key in (ord("q"), 27):
             return
         elif key in (ord("s"), ord("S")):
-            curses.def_prog_mode()
-            curses.endwin()
-            scans = [collect_remote(node) for node in nodes]
-            curses.reset_prog_mode()
+            with suspended_curses():
+                scans = [collect_remote(node) for node in nodes]
             win.refresh()
             pager(win, "Стенд: обнаружение", fleet_lines(scans))
         elif key in (ord("d"), ord("D")):
@@ -92,19 +91,25 @@ def draw_fleet_menu(
             selected = draw_module_menu(win, modules, f"Модуль для {node.name}")
             if not selected:
                 continue
-            module_id = selected[0]
-            if not dry_run and not ask(win, f"Применить {module_id} на {node.name}?"):
+            if not dry_run and not ask(win, f"Применить {', '.join(selected)} на {node.name}?"):
                 continue
-            curses.def_prog_mode()
-            curses.endwin()
-            result = deploy_module(node, project_root, module_id, dry_run=dry_run)
-            curses.reset_prog_mode()
-            win.refresh()
+            results = []
+            for module_id in selected:
+                with suspended_curses():
+                    result = deploy_module(node, project_root, module_id, dry_run=dry_run)
+                win.refresh()
+                results.append((module_id, result))
+                if result.returncode != 0:
+                    break
             lines = [
-                (f"deploy {module_id} → {node.name}", "title"),
-                (f"код: {result.returncode}", "ok" if result.returncode == 0 else "err"),
+                (f"deploy → {node.name}", "title"),
                 "",
             ]
-            lines += [(line, "") for line in (result.stdout or "").splitlines()]
-            lines += [(line, "err") for line in (result.stderr or "").splitlines()]
+            for module_id, result in results:
+                lines.append((f"{module_id}: код {result.returncode}",
+                              "ok" if result.returncode == 0 else "err"))
+                lines += [(line, "") for line in (result.stdout or "").splitlines()]
+                lines += [(line, "err") for line in (result.stderr or "").splitlines()]
+            if len(selected) > len(results):
+                lines.append((f"не применены после ошибки: {', '.join(selected[len(results):])}", "warn"))
             pager(win, "Результат deploy", lines)

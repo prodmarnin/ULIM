@@ -14,15 +14,22 @@ import base64
 import hmac
 import json
 import os
+import re
 import secrets
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 PASSWORD_FILE = Path.home() / ".config" / "ulim" / "web.pass"
 USER = "admin"
 MAX_BODY = 4096
+# Допустимое имя сетевого интерфейса Linux: ASCII, не длиннее IFNAMSIZ-1.
+IFACE_RE = re.compile(r"[A-Za-z0-9_.:-]+")
+IFACE_MAX_LEN = 15
+# Сериализует изменяющие операции (применение, службы, заданная сеть),
+# чтобы параллельные запросы не перезаписывали бэкапы/state/network.json.
+MUTATION_LOCK = threading.Lock()
 
 HTML = """<!doctype html>
 <html lang="ru">
@@ -104,17 +111,26 @@ async function api(path, options) {
   return data;
 }
 
+function esc(value) {
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 async function load() {
   const d = await api('/api/status');
   if (d.error) { $('host').textContent = d.error; return; }
   $('host').textContent = d.host + ' · ' + d.os + ' · шлюз: ' + (d.gateways[0] || 'нет') + ' · конфликтов: ' + d.conflicts;
   const t = $('ifaces');
   t.innerHTML = '<tr><th>интерфейс</th><th>состояние</th><th>адреса</th></tr>' +
-    d.interfaces.map(i => '<tr><td>' + i.name + '</td><td class="' + (i.state === 'UP' ? 'ok' : 'dim') +
-      '">' + i.state + '</td><td>' + (i.addresses.join(', ') || '-') + '</td></tr>').join('');
+    d.interfaces.map(i => '<tr><td>' + esc(i.name) + '</td><td class="' + (i.state === 'UP' ? 'ok' : 'dim') +
+      '">' + esc(i.state) + '</td><td>' + esc(i.addresses.join(', ') || '-') + '</td></tr>').join('');
   const sel = $('iface');
   const current = sel.value;
-  sel.innerHTML = d.interfaces.map(i => '<option>' + i.name + '</option>').join('');
+  sel.innerHTML = d.interfaces.map(i => '<option value="' + esc(i.name) + '">' + esc(i.name) + '</option>').join('');
   if (current) sel.value = current;
   loadModules(d.modules);
 }
@@ -125,17 +141,28 @@ function loadModules(modules) {
   m.innerHTML = '<tr><th>модуль</th><th>служба</th><th>состояние</th><th>установлен</th><th>действия</th></tr>' +
     modules.map(x => {
       const cls = x.state === 'active' ? 'ok' : (x.state === 'inactive' || x.state === 'not-configured' ? 'dim' : 'bad');
+      const id = esc(x.id);
       const svc = x.service
-        ? '<button class="small" onclick="svc(\'' + x.id + '\',\'start\')">старт</button> ' +
-          '<button class="small" onclick="svc(\'' + x.id + '\',\'stop\')">стоп</button> ' +
-          '<button class="small" onclick="svc(\'' + x.id + '\',\'restart\')">рестарт</button>'
+        ? '<button class="small" data-action="svc" data-svc="start" data-id="' + id + '">старт</button> ' +
+          '<button class="small" data-action="svc" data-svc="stop" data-id="' + id + '">стоп</button> ' +
+          '<button class="small" data-action="svc" data-svc="restart" data-id="' + id + '">рестарт</button>'
         : '-';
-      return '<tr><td>' + x.id + '</td><td>' + (x.service || '-') + '</td><td class="' + cls + '">' + x.state +
+      return '<tr><td>' + id + '</td><td>' + esc(x.service || '-') + '</td><td class="' + cls + '">' + esc(x.state) +
         '</td><td>' + (x.installed ? 'да' : 'нет') + '</td><td>' +
-        '<button class="small" onclick="plan(\'' + x.id + '\')">План</button> ' +
-        '<button class="small" onclick="apply(\'' + x.id + '\')">Применить</button> ' + svc + '</td></tr>';
+        '<button class="small" data-action="plan" data-id="' + id + '">План</button> ' +
+        '<button class="small" data-action="apply" data-id="' + id + '">Применить</button> ' + svc + '</td></tr>';
     }).join('');
 }
+
+$('modules').addEventListener('click', ev => {
+  const btn = ev.target.closest('button[data-action]');
+  if (!btn) return;
+  const id = btn.dataset.id || '';
+  const action = btn.dataset.action;
+  if (action === 'plan') plan(id);
+  else if (action === 'apply') apply(id);
+  else if (action === 'svc') svc(id, btn.dataset.svc);
+});
 
 async function setNet() {
   const d = await api('/api/network', {method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -159,44 +186,27 @@ async function plan(id) {
   const d = await api('/api/plan/' + encodeURIComponent(id));
   if (d.error) { $('plan').textContent = d.error; return; }
   $('plan').textContent = d.plans.map(p =>
-    '=== ' + p.title + ' ===
-' +
-    p.notes.map(n => '• ' + n).join('
-') +
-    (p.warnings.length ? '
-
-! ' + p.warnings.join('
-! ') : '') +
-    (p.conflicts.length ? '
-
-КОНФЛИКТЫ:
-' + p.conflicts.map(c => '[' + c.severity + '] ' + c.message).join('
-') : '') +
-    '
-
-ФАЙЛЫ:
-' + p.files.map(f => f.path + '
-' + f.diff).join('
-') +
-    '
-КОМАНДЫ:
-' + (p.commands.length ? p.commands.join('
-') : '-') +
-    '
-СЛУЖБЫ: ' + (p.services.join(', ') || '-')
-  ).join('
-
-');
+    '=== ' + p.title + ' ===\\n' +
+    p.notes.map(n => '• ' + n).join('\\n') +
+    (p.warnings.length ? '\\n\\n! ' + p.warnings.join('\\n! ') : '') +
+    (p.conflicts.length ? '\\n\\nКОНФЛИКТЫ:\\n' +
+      p.conflicts.map(c => '[' + c.severity + '] ' + c.message).join('\\n') : '') +
+    '\\n\\nФАЙЛЫ:\\n' + p.files.map(f => f.path + '\\n' + f.diff).join('\\n') +
+    '\\nКОМАНДЫ:\\n' + (p.commands.length ? p.commands.join('\\n') : '-') +
+    '\\nСЛУЖБЫ: ' + (p.services.join(', ') || '-')
+  ).join('\\n\\n');
 }
 async function apply(id) {
   if (!confirm('Применить ' + id + '?')) return;
   msg('применяю ' + id + '...');
-  const d = await api('/api/apply/' + encodeURIComponent(id), {method: 'POST'});
+  const d = await api('/api/apply/' + encodeURIComponent(id),
+    {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
   msg(d.error || ('итог: ' + (d.ok ? 'OK' : 'FAIL') + (d.rolled_back ? ' (откат)' : '') + ' ' + (d.messages || []).join('; ')));
   load(); loadNet();
 }
 async function svc(id, action) {
-  const d = await api('/api/service/' + encodeURIComponent(id) + '/' + action, {method: 'POST'});
+  const d = await api('/api/service/' + encodeURIComponent(id) + '/' + encodeURIComponent(action),
+    {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
   msg(d.error || (action + ' ' + (d.unit || id) + ': ' + (d.ok ? 'OK' : 'FAIL') + ' ' + (d.detail || '')));
   loadModules();
 }
@@ -205,15 +215,11 @@ async function checkHealth() {
   const d = await api('/api/health');
   if (d.error) { $('health').textContent = d.error; return; }
   $('health').textContent = d.modules.map(m => (m.ok ? 'OK   ' : 'FAIL ') + m.module +
-    (m.ok ? '' : '
-     ' + m.checks.filter(c => c.ok === false).map(c => c.name + ': ' + c.detail).join('
-     '))).join('
-');
+    (m.ok ? '' : '\\n     ' + m.checks.filter(c => c.ok === false).map(c => c.name + ': ' + c.detail).join('\\n     '))).join('\\n');
 }
 async function showLogs() {
   const d = await api('/api/logs');
-  $('logs').textContent = d.error ? d.error : (d.file ? '# ' + d.file + '
-' + d.lines.join('') : 'логов нет');
+  $('logs').textContent = d.error ? d.error : (d.file ? '# ' + d.file + '\\n' + d.lines.join('') : 'логов нет');
 }
 load(); loadNet(); setInterval(load, 15000);
 </script>
@@ -230,13 +236,29 @@ def load_password(explicit: str = "") -> str:
     if env:
         return env
     if PASSWORD_FILE.is_file():
-        stored = PASSWORD_FILE.read_text(encoding="utf-8").strip()
+        try:
+            stored = PASSWORD_FILE.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
+            stored = ""
         if stored:
             return stored
     password = secrets.token_urlsafe(12)
-    PASSWORD_FILE.parent.mkdir(parents=True, exist_ok=True)
-    PASSWORD_FILE.write_text(password + "\n", encoding="utf-8")
-    PASSWORD_FILE.chmod(0o600)
+    # Создаём файл с 0600 сразу (без окна с правами umask) и атомарно
+    # подменяем: временный файл + os.replace.
+    tmp = PASSWORD_FILE.with_name(
+        PASSWORD_FILE.name + f".{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        PASSWORD_FILE.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(password + "\n")
+        os.replace(str(tmp), str(PASSWORD_FILE))
+    except OSError:
+        try:
+            os.unlink(str(tmp))
+        except OSError:
+            pass
     return password
 
 
@@ -327,19 +349,27 @@ def network_set(iface: str, cidr: str) -> dict:
     """Задать адрес интерфейсу (или сбросить пустым cidr)."""
     from core.network_override import load_overrides, normalize_cidr, override_path, save_overrides
 
-    if not iface or not iface.replace("-", "").replace(".", "").replace("_", "").isalnum():
+    if not iface or len(iface) > IFACE_MAX_LEN or not IFACE_RE.fullmatch(iface):
         return {"ok": False, "error": "неверное имя интерфейса"}
     path = override_path()
-    overrides = load_overrides(path)
-    if not cidr:
-        overrides.pop(iface, None)
-    else:
-        try:
-            overrides[iface] = normalize_cidr(cidr)
-        except ValueError as exc:
-            return {"ok": False, "error": str(exc)}
-    save_overrides(path, overrides)
+    with MUTATION_LOCK:
+        overrides = load_overrides(path)
+        if not cidr:
+            overrides.pop(iface, None)
+        else:
+            try:
+                overrides[iface] = normalize_cidr(cidr)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+        save_overrides(path, overrides)
     return {"ok": True, "overrides": overrides}
+
+
+def _nonempty_log(path: Path) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
 
 
 def logs_payload(lines: int = 60) -> dict:
@@ -348,6 +378,9 @@ def logs_payload(lines: int = 60) -> dict:
     from core.logger import tail_log
 
     files = sorted(DEFAULT_LOG_DIR.glob("*.log")) if DEFAULT_LOG_DIR.is_dir() else []
+    # текущий процесс создаёт при старте новый пустой лог — показываем
+    # последний непустой, как и `ulim logs`.
+    files = [path for path in files if _nonempty_log(path)]
     if not files:
         return {"file": "", "lines": []}
     return {"file": str(files[-1]), "lines": list(tail_log(files[-1], max(1, min(lines, 500))))}
@@ -383,12 +416,14 @@ def service_action(module_id: str, action: str) -> dict:
         return {"ok": False, "error": "нужен root"}
     if action not in ("start", "stop", "restart"):
         return {"ok": False, "error": "недопустимое действие"}
-    _snapshot, _topology, modules, _view = load_context()
-    module = modules.get(module_id)
-    if module is None or not module.service:
-        return {"ok": False, "error": "у модуля нет службы"}
-    out = run(["systemctl", action, module.service], timeout=120)
-    return {"ok": out.returncode == 0, "unit": module.service,
+    with MUTATION_LOCK:
+        _snapshot, _topology, modules, _view = load_context()
+        module = modules.get(module_id)
+        if module is None or not module.service:
+            return {"ok": False, "error": "у модуля нет службы"}
+        unit = module.service
+        out = run(["systemctl", action, unit], timeout=120)
+    return {"ok": out.returncode == 0, "unit": unit,
             "detail": (out.stdout + out.stderr).strip()[:300]}
 
 
@@ -404,12 +439,13 @@ def apply_module(module_id: str) -> dict:
 
     if not is_root():
         return {"ok": False, "error": "нужен root"}
-    _snapshot, _topology, modules, view = load_context()
-    if modules.get(module_id) is None:
-        return {"ok": False, "error": f"модуль {module_id!r} не найден"}
-    changesets = ConfigurationEngine(modules, view).build([module_id])
-    engine = DeploymentEngine(BackupManager(), ValidationEngine(), StateStore().load())
-    result = engine.apply(changesets, confirm=lambda _text: True)
+    with MUTATION_LOCK:
+        _snapshot, _topology, modules, view = load_context()
+        if modules.get(module_id) is None:
+            return {"ok": False, "error": f"модуль {module_id!r} не найден"}
+        changesets = ConfigurationEngine(modules, view).build([module_id])
+        engine = DeploymentEngine(BackupManager(), ValidationEngine(), StateStore().load())
+        result = engine.apply(changesets, confirm=lambda _text: True)
     return {"ok": result.ok, "rolled_back": result.rolled_back,
             "messages": list(result.messages)}
 
@@ -429,11 +465,39 @@ class Handler(BaseHTTPRequestHandler):
         if not header.startswith("Basic "):
             return False
         try:
-            decoded = base64.b64decode(header[6:]).decode("utf-8", "replace")
-        except ValueError:
+            raw = base64.b64decode(header[6:].strip(), validate=True)
+            decoded = raw.decode("utf-8")
+        except ValueError:  # сюда же binascii.Error и UnicodeDecodeError
             return False
-        user, _, password = decoded.partition(":")
-        return user == USER and hmac.compare_digest(password, self.password)
+        user, sep, password = decoded.partition(":")
+        if not sep or user != USER:
+            return False
+        # compare_digest для str падает на не-ASCII — сравниваем байты.
+        return hmac.compare_digest(password.encode("utf-8"),
+                                   str(self.password).encode("utf-8"))
+
+    def _same_origin(self) -> bool:
+        """Origin/Referer (если есть) должны указывать на наш же Host."""
+        host = self.headers.get("Host", "").strip().lower()
+        for name in ("Origin", "Referer"):
+            value = self.headers.get(name)
+            if not value:
+                continue
+            parsed = urlparse(value.strip())
+            if parsed.scheme not in ("http", "https") or parsed.netloc.lower() != host:
+                return False
+        return True
+
+    def _csrf_ok(self) -> bool:
+        """Защита от CSRF: изменяющий POST — только JSON и с того же источника."""
+        ctype = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            return False
+        return self._same_origin()
+
+    def _csrf_error(self) -> None:
+        self._json({"error": "запрос отклонён: требуется Content-Type "
+                             "application/json и тот же источник"}, 403)
 
     def _send(self, code: int, body: str, ctype: str = "application/json; charset=utf-8") -> None:
         data = body.encode("utf-8")
@@ -471,48 +535,76 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/health":
             return self._safe(health_payload)
         if path.startswith("/api/plan/"):
-            module_id = path.rsplit("/", 1)[-1]
+            module_id = unquote(path.rsplit("/", 1)[-1])
             return self._safe(lambda: plan_payload(module_id))
         return self._json({"error": "not found"}, 404)
 
-    def _safe(self, builder) -> None:
+    def _safe(self, builder, error_code: int = 404) -> None:
         """Ошибка обнаружения не роняет сервер, а уходит в JSON."""
         try:
             payload = builder()
         except Exception as exc:
             return self._json({"error": f"{type(exc).__name__}: {exc}"}, 500)
-        code = 404 if isinstance(payload, dict) and payload.get("error") else 200
-        return self._json(payload, code)
+        if isinstance(payload, dict) and payload.get("error"):
+            return self._json(payload, error_code)
+        return self._json(payload, 200)
 
     def do_POST(self) -> None:  # noqa: N802
         if not self._auth_ok():
             return self._unauthorized()
         path = urlparse(self.path).path
-        length = int(self.headers.get("Content-Length") or 0)
+        raw_length = self.headers.get("Content-Length")
+        try:
+            length = int(raw_length) if raw_length is not None else 0
+        except (TypeError, ValueError):
+            return self._json({"error": "неверный Content-Length"}, 400)
+        if length < 0:
+            return self._json({"error": "неверный Content-Length"}, 400)
         if length > MAX_BODY:
             return self._json({"error": "слишком большой запрос"}, 413)
+        # Запрет и CSRF для изменяющих маршрутов проверяем до чтения тела:
+        # отказ не должен зависеть от его содержимого.
+        if path == "/api/network":
+            if not self._csrf_ok():
+                return self._csrf_error()
+        elif path.startswith("/api/apply/"):
+            if not self.allow_apply:
+                return self._json({"error": "применение из веба запрещено: запустите с --allow-apply"}, 403)
+            if not self._csrf_ok():
+                return self._csrf_error()
+        elif path.startswith("/api/service/"):
+            if not self.allow_apply:
+                return self._json({"error": "управление службами из веба запрещено: запустите с --allow-apply"}, 403)
+            if not self._csrf_ok():
+                return self._csrf_error()
         body = {}
         if length:
             try:
-                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                raw = self.rfile.read(length)
+            except OSError:
+                return self._json({"error": "не удалось прочитать тело запроса"}, 400)
+            if len(raw) != length:
+                return self._json({"error": "неполное тело запроса"}, 400)
+            try:
+                body = json.loads(raw.decode("utf-8"))
             except (json.JSONDecodeError, UnicodeDecodeError):
                 return self._json({"error": "тело запроса не JSON"}, 400)
             if not isinstance(body, dict):
                 return self._json({"error": "ожидается JSON-объект"}, 400)
         if path == "/api/network":
             return self._safe(lambda: network_set(str(body.get("iface") or ""),
-                                                 str(body.get("cidr") or "")))
+                                                 str(body.get("cidr") or "")),
+                              error_code=400)
         if path.startswith("/api/apply/"):
-            if not self.allow_apply:
-                return self._json({"error": "применение из веба запрещено: запустите с --allow-apply"}, 403)
-            return self._safe(lambda: apply_module(path.rsplit("/", 1)[-1]))
+            module_id = unquote(path.rsplit("/", 1)[-1])
+            return self._safe(lambda: apply_module(module_id))
         if path.startswith("/api/service/"):
-            if not self.allow_apply:
-                return self._json({"error": "управление службами из веба запрещено: запустите с --allow-apply"}, 403)
-            parts = path.rsplit("/", 2)
-            if len(parts) != 3:
+            rest = path[len("/api/service/"):]
+            parts = rest.split("/")
+            if len(parts) != 2 or not parts[0] or not parts[1]:
                 return self._json({"error": "формат: /api/service/<модуль>/<действие>"}, 400)
-            return self._safe(lambda: service_action(parts[1], parts[2]))
+            module_id, action = unquote(parts[0]), unquote(parts[1])
+            return self._safe(lambda: service_action(module_id, action), error_code=400)
         return self._json({"error": "not found"}, 404)
 
 

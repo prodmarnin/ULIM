@@ -51,7 +51,8 @@ echo "===route6"; ip -6 -j route show table all 2>/dev/null
 echo "===neigh"; ip -j neigh show 2>/dev/null
 echo "===ss"; ss -H -tulpn 2>/dev/null
 echo "===svc"; systemctl list-units --type=service --state=running --no-legend --plain --no-pager 2>/dev/null
-echo "===dns"; (resolvectl dns 2>/dev/null || cat /etc/resolv.conf 2>/dev/null)
+echo "===dns"; resolvectl dns 2>/dev/null
+echo "===resolv"; cat /etc/resolv.conf 2>/dev/null
 echo "===wifi"; ls -d /sys/class/net/*/wireless 2>/dev/null | cut -d/ -f5
 echo "===speed"; for i in /sys/class/net/*/speed; do echo "$(basename "$(dirname "$i")") $(cat "$i" 2>/dev/null)"; done
 """
@@ -123,10 +124,18 @@ def parse_remote_bundle(text: str) -> Snapshot:
         if len(fields) == 2 and fields[0] in interfaces and fields[1].isdigit():
             interfaces[fields[0]].speed = f"{fields[1]} Мбит/с"
     dns_text = parts.get("dns", "")
+    resolv_text = parts.get("resolv", "")
     if "nameserver" in dns_text:
+        # старый формат бандла: в секции dns сразу вывод resolv.conf
         dns_servers, dns_source = parse_resolv_conf(dns_text), "resolv.conf"
     else:
         dns_servers, dns_source = parse_resolvectl_dns(dns_text), "resolvectl"
+        # resolvectl мог отработать успешно, но без серверов (resolved без
+        # настроенного DNS) — тогда берём /etc/resolv.conf, как локально.
+        if not dns_servers and resolv_text:
+            fallback = parse_resolv_conf(resolv_text)
+            if fallback:
+                dns_servers, dns_source = fallback, "resolv.conf"
     return Snapshot(
         system=system,
         interfaces=interfaces,
@@ -306,9 +315,12 @@ def deploy_module(
         # если tar в системе нет.
         # conf/inventory.conf исключаем: в нём пароли узлов, а копия проекта
         # уезжает в /tmp на каждой машине (секреты не должны покидать хост).
+        # conf/network.json — локальные сетевые override: на удалённом узле
+        # они применились бы к чужим интерфейсам и исказили план.
         tar = run(
             ["tar", "-C", str(project_root), "--exclude=.git", "--exclude=__pycache__",
              "--exclude=*.pyc", "--exclude=conf/*.conf",
+             "--exclude=conf/network.json",
              "-czf", str(archive), *PROJECT_FILES],
             timeout=120,
         )

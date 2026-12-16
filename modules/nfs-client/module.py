@@ -72,6 +72,11 @@ class NfsClientModule(BaseModule):
             "remote_path": "/srv/nfs/ulim",
             "mountpoint": "/mnt/nfs",
         })
+        # Имя юнита известно уже при анализе: DeploymentEngine проверяет
+        # наличие systemd до установки пакетов и записи файлов.
+        unit = unit_name(plan.settings["mountpoint"])
+        plan.settings["unit"] = unit
+        self.service = unit if server else ""
         if server:
             plan.notes.append(f"Сервер NFS найден среди соседей: {server} (открыт 2049)")
         else:

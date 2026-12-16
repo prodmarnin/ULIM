@@ -97,11 +97,39 @@ class ConfigurationEngine:
         self._cross_conflicts(result)
         return result
 
+    @staticmethod
+    def _effective_ports(cs: ChangeSet) -> set[tuple[str, int]]:
+        """Порты модуля с учётом его плана.
+
+        Помимо статических module.ports учитываются динамические порты из
+        settings: listen_port (wireguard, udp) и planned_ports (sshd,
+        haproxy — список [proto, port]).
+        """
+        ports: set[tuple[str, int]] = {(proto, port) for port, proto in cs.module.ports}
+        settings = cs.plan.settings
+        listen = settings.get("listen_port")
+        if listen is not None:
+            try:
+                listen_port = int(listen)
+            except (TypeError, ValueError):
+                listen_port = 0
+            if 1 <= listen_port <= 65535:
+                ports.add(("udp", listen_port))
+        for item in settings.get("planned_ports") or []:
+            try:
+                proto, port = item
+                value = int(port)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= value <= 65535:
+                ports.add((str(proto), value))
+        return ports
+
     def _cross_conflicts(self, changesets: list[ChangeSet]) -> None:
         """Найти порты, которые два выбранных модуля слушают одновременно."""
         owners: dict[tuple[str, int], str] = {}
         for cs in changesets:
-            for port, proto in cs.module.ports:
+            for proto, port in sorted(self._effective_ports(cs)):
                 key = (proto, port)
                 if key in owners and owners[key] != cs.module_id:
                     cs.plan.conflicts.append(Conflict(

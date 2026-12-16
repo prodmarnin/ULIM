@@ -237,6 +237,9 @@ class TopologyEngine:
                 f":{route.prefsrc or '-'}:{route.protocol or '-'}"
             )
             if route_id in nodes:
+                # Точный дубль маршрута: узел один, но факт повтора сохраняем,
+                # чтобы _conflicts мог выдать предупреждение.
+                nodes[route_id].params["copies"] = nodes[route_id].params.get("copies", 1) + 1
                 continue
             add(TopoNode(
                 id=route_id,
@@ -454,8 +457,17 @@ class TopologyEngine:
         for vpn_net, vpn_id in vpn_nets:
             if vpn_net is None or _is_ignored(vpn_net):
                 continue
+            vpn_node = nodes.get(vpn_id)
+            vpn_iface = str((vpn_node.params.get("name") if vpn_node else "") or "")
             for local_net, local_id in local_nets:
                 if local_net is None or local_id == vpn_id or _is_ignored(local_net):
+                    continue
+                local_node = nodes.get(local_id)
+                local_ifaces = set(local_node.params.get("interfaces", [])) if local_node else set()
+                # Собственная подсеть VPN (создана из его же конфига или
+                # адреса его интерфейса) — это не пересечение с локальной сетью.
+                if (vpn_node is not None and local_id in vpn_node.edges
+                        and (not local_ifaces or local_ifaces <= {vpn_iface})):
                     continue
                 if vpn_net.version == local_net.version and vpn_net.overlaps(local_net):
                     conflicts.append(Conflict(
@@ -487,25 +499,19 @@ class TopologyEngine:
                              f"(метрика {metric}): проверьте next-hop"),
                     nodes=[node.id for node in routes],
                 ))
-        seen_routes: dict[tuple, str] = {}
         for node in nodes.values():
             if node.kind != "route":
                 continue
-            key = (
-                node.params.get("family"), node.params.get("dst"),
-                node.params.get("table"), node.params.get("metric"),
-                node.params.get("dev"), node.params.get("gateway"),
-                node.params.get("prefsrc"), node.params.get("protocol"),
-            )
-            if key in seen_routes:
+            copies = node.params.get("copies", 1)
+            if copies > 1:
                 conflicts.append(Conflict(
                     kind="route-conflict",
                     severity="warning",
                     message=(f"Повторяющийся маршрут: {node.params.get('dst')} "
-                             f"table={node.params.get('table')} dev={node.params.get('dev') or '-'}"),
-                    nodes=[seen_routes[key], node.id],
+                             f"table={node.params.get('table')} dev={node.params.get('dev') or '-'} "
+                             f"(повторов: {copies})"),
+                    nodes=[node.id],
                 ))
-            seen_routes[key] = node.id
 
         # 6. шлюз вне подсети своего интерфейса (возможно onlink)
         for node in nodes.values():
@@ -516,6 +522,10 @@ class TopologyEngine:
             try:
                 gw_ip = ipaddress.ip_address(gw)
             except ValueError:
+                continue
+            # IPv6 link-local next-hop (fe80::/10) по определению не входит
+            # в глобальную подсеть интерфейса — это не onlink-аномалия.
+            if gw_ip.version == 6 and gw_ip.is_link_local:
                 continue
             ifaces_nodes = [n for n in subnets if iface in n.params.get("interfaces", [])]
             nets = [_norm_net(n.params["network"]) for n in ifaces_nodes]

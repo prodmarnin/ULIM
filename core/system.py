@@ -196,7 +196,11 @@ def run(
             out = out.decode(errors="replace")
         if isinstance(err, bytes):
             err = err.decode(errors="replace")
-        return subprocess.CompletedProcess(list(args), 124, out, f"таймаут {timeout}с")
+        message = f"таймаут {timeout}с"
+        partial = err.strip()
+        if partial:
+            message += f": {partial[-300:]}"
+        return subprocess.CompletedProcess(list(args), 124, out, message)
 
 
 def run_ok(*args: str, **kwargs) -> bool:

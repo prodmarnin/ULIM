@@ -241,12 +241,19 @@ def parse_link_json(text: str) -> dict[str, dict]:
             continue
         linkinfo = item.get("linkinfo") or {}
         info_data = linkinfo.get("info_data") or {}
+        link_type = item.get("link_type", "")
+        info_kind = linkinfo.get("info_kind", "")
+        parent = info_data.get("parent") or item.get("parentdev")
+        # В `ip -j link` родитель VLAN обычно лежит в поле "link",
+        # а parentdev есть не во всех версиях iproute2.
+        if not parent and (link_type == "vlan" or info_kind == "vlan"):
+            parent = item.get("link")
         info[name] = {
-            "link_type": item.get("link_type", ""),
-            "info_kind": linkinfo.get("info_kind", ""),
+            "link_type": link_type,
+            "info_kind": info_kind,
             "master": item.get("master", None),
             "vlan_id": info_data.get("id"),
-            "parent": info_data.get("parent") or item.get("parentdev"),
+            "parent": parent,
             "flags": item.get("flags", []),
         }
     return info
@@ -300,7 +307,16 @@ def enrich_interfaces(
         speed = _read_sys(sys_net / iface.name / "speed")
         if speed and speed.lstrip("-").isdigit() and int(speed) > 0:
             iface.speed = f"{int(speed)} Мбит/с"
-        iface.is_virtual = (Path("/sys/devices/virtual/net") / iface.name).exists()
+        # Виртуальные устройства в sysfs лежат в /sys/devices/virtual/net;
+        # /sys/class/net/<name> — симлинк туда. Определяем по реальному пути
+        # относительно переданного sys_net, чтобы не читать /sys локальной
+        # машины для удалённых снимков.
+        net_entry = sys_net / iface.name
+        try:
+            resolved = net_entry.resolve()
+        except OSError:
+            resolved = net_entry
+        iface.is_virtual = "virtual" in resolved.parts
         result[iface.name] = iface
     return result
 

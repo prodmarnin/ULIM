@@ -429,13 +429,14 @@ pre {
 .gui-shell { display: grid; grid-template-columns: minmax(0, 1fr) 330px; gap: 14px; align-items: start; }
 .gui-wrap { overflow: auto; max-height: 600px; padding: 6px 0; }
 .gui-wrap svg { display: block; }
-.gui-node rect { fill: var(--surface); stroke: var(--line-strong); stroke-width: 1; cursor: pointer; transition: fill .13s, stroke .13s; }
-.gui-node:hover rect { fill: var(--accent-tint); stroke: var(--accent); }
-.gui-node.selected rect { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1.6; }
-.gui-node.host rect { stroke-width: 1.6; }
-.gui-node text { font: 10.5px var(--sans); fill: var(--ink); pointer-events: none; }
-.gui-node .sub { fill: var(--muted); font-size: 9.5px; }
-.gui-node .kind { fill: var(--faint); font: 9px var(--mono); }
+.gui-machine rect { fill: var(--surface); stroke: var(--line-strong); stroke-width: 1; cursor: pointer; transition: fill .13s, stroke .13s; }
+.gui-machine:hover rect { fill: var(--accent-tint); stroke: var(--accent); }
+.gui-machine.selected rect { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1.6; }
+.gui-machine text { font: 10.5px var(--sans); fill: var(--ink); pointer-events: none; }
+.gui-machine .machine-name { font-weight: 620; font-size: 12px; }
+.gui-machine .sub { fill: var(--muted); font-size: 9.5px; }
+.gui-machine .mono-line { fill: var(--muted); font: 9.5px var(--mono); }
+.gui-machine .kind { fill: var(--faint); font: 9px var(--mono); }
 .gui-edge { stroke: var(--line-strong); fill: none; opacity: .65; }
 .gui-config { position: sticky; top: 58px; }
 .gui-form { display: grid; gap: 10px; padding: 14px 16px; }
@@ -1634,142 +1635,154 @@ document.addEventListener("keydown", ev => {
 });
 
 /* ---- GUI-настройка ---------------------------------------------- */
-const guiState = {data: null, overrides: {}, nodes: new Map(), selected: null};
-function truncate(text, n) {
-  text = String(text || "");
-  return text.length > n ? text.slice(0, n - 1) + "…" : text;
-}
+const guiState = {machines: [], selected: null, status: null, net: null};
 async function loadGui() {
-  const [status, net] = await Promise.all([api("/api/status"), api("/api/network")]);
-  if (status.error) { $("gui-hint").textContent = status.error; return; }
-  guiState.data = status;
-  guiState.overrides = net.overrides || {};
+  const [machines, status, net] = await Promise.all([
+    api("/api/machines"), api("/api/status"), api("/api/network")]);
+  if (machines.error) { $("gui-hint").textContent = machines.error; return; }
+  guiState.machines = machines.machines || [];
+  guiState.status = status.error ? null : status;
+  guiState.net = net.error ? {overrides: {}} : net;
   drawGui();
+  const selected = guiState.machines.find(m => m.id === guiState.selected);
+  if (selected) renderGuiDetail(selected);
 }
 function drawGui() {
-  const d = guiState.data;
-  const nodes = [{id: "host", kind: "host", label: d.host, sub: d.os, x: 300, y: 120, w: 200, h: 58}];
-  const ifaces = d.interfaces || [];
-  ifaces.forEach((iface, idx) => nodes.push({id: "if:" + iface.name, kind: "iface",
-    label: iface.name, sub: (iface.addresses || []).join(", ") || iface.state,
-    x: 20, y: 30 + idx * 54, w: 210, h: 38, data: iface}));
-  const mods = (d.modules || []).filter(m => m.installed);
-  mods.forEach((m, idx) => nodes.push({id: "mod:" + m.id, kind: "module",
-    label: m.id, sub: m.service || m.state,
-    x: 560 + Math.floor(idx / 14) * 220, y: 26 + (idx % 14) * 40, w: 200, h: 30, data: m}));
-  guiState.nodes = new Map(nodes.map(n => [n.id, n]));
-  const host = guiState.nodes.get("host");
-  let edges = "";
-  for (const n of nodes.slice(1)) {
-    const x1 = n.x < host.x ? n.x + n.w : host.x;
-    const x2 = n.x < host.x ? host.x : n.x;
-    const y1 = n.y + n.h / 2, y2 = host.y + host.h / 2, mx = (x1 + x2) / 2;
-    edges += `<path class="gui-edge" d="M${x1} ${y1} C${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}"/>`;
-  }
+  const machines = guiState.machines;
+  const w = 230, h = 96, gap = 18, cols = 3;
+  const width = cols * (w + gap) + gap;
+  const rows = Math.max(1, Math.ceil(machines.length / cols));
+  const height = rows * (h + gap) + gap;
   let body = "";
-  for (const n of nodes) {
-    const level = n.kind === "module"
-      ? (n.data.state === "active" ? "ok" : n.data.state === "inactive" || n.data.state === "not-configured" ? "dim" : "bad")
-      : n.kind === "iface" ? (n.data.state === "UP" ? "ok" : "dim") : "ok";
-    const color = level === "ok" ? "var(--ok-dot)" : level === "bad" ? "var(--bad-dot)" : "var(--faint)";
-    body += `<g class="gui-node ${n.kind}${guiState.selected === n.id ? " selected" : ""}" data-id="${esc(n.id)}">` +
-      `<title>${esc(n.label)}</title>` +
-      `<rect x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="7"/>` +
-      `<circle cx="${n.x + 11}" cy="${n.y + 16}" r="3" fill="${color}"/>` +
-      `<text x="${n.x + 20}" y="${n.y + (n.kind === "host" ? 24 : 17)}">${esc(n.label)}</text>` +
-      `<text class="sub" x="${n.x + 20}" y="${n.y + (n.kind === "host" ? 42 : 28)}">${esc(truncate(n.sub, 26))}</text>` +
-      (n.kind === "host" ? `<text class="kind" x="${n.x + 11}" y="${n.y + n.h - 6}">этот узел</text>` : "") +
-      "</g>";
-  }
-  const width = 20 + 560 + 220 * Math.max(1, Math.ceil(mods.length / 14)) + 200;
-  const height = Math.max(320, ifaces.length * 54 + 70, 26 + Math.min(mods.length, 14) * 40 + 20);
+  machines.forEach((m, idx) => {
+    const x = gap + (idx % cols) * (w + gap);
+    const y = gap + Math.floor(idx / cols) * (h + gap);
+    const selected = guiState.selected === m.id;
+    body += `<g class="gui-machine${selected ? " selected" : ""}" data-id="${esc(m.id)}">` +
+      `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="10"/>` +
+      `<circle cx="${x + 16}" cy="${y + 18}" r="3.5" fill="${m.kind === "local" ? "var(--accent)" : "var(--ok-dot)"}"/>` +
+      `<text class="machine-name" x="${x + 26}" y="${y + 22}">${esc(m.name)}</text>` +
+      `<text class="sub" x="${x + 16}" y="${y + 44}">${m.kind === "local" ? "эта машина" : "узел стенда"}</text>` +
+      `<text class="mono-line" x="${x + 16}" y="${y + 62}">${esc(m.kind === "local" ? m.detail : m.user + "@" + m.host + ":" + m.port)}</text>` +
+      `<text class="kind" x="${x + 16}" y="${y + 80}">${m.kind === "local" ? "localhost" : "ssh"}</text></g>`;
+  });
   const svg = $("gui-graph");
   svg.setAttribute("width", width);
   svg.setAttribute("height", height);
-  svg.innerHTML = edges + body;
-  $("gui-hint").textContent = ifaces.length + " интерфейсов · " + mods.length + " установленных служб";
-  svg.querySelectorAll(".gui-node").forEach(g => g.addEventListener("click", () => selectGuiNode(g.dataset.id)));
+  svg.innerHTML = body;
+  $("gui-hint").textContent = machines.length + " машин(ы) на схеме";
+  svg.querySelectorAll(".gui-machine").forEach(g =>
+    g.addEventListener("click", () => selectGuiMachine(g.dataset.id)));
 }
-function selectGuiNode(id) {
+function selectGuiMachine(id) {
   guiState.selected = id;
-  document.querySelectorAll(".gui-node").forEach(g =>
+  document.querySelectorAll(".gui-machine").forEach(g =>
     g.classList.toggle("selected", g.dataset.id === id));
-  const node = guiState.nodes.get(id);
-  if (node) renderGuiDetail(node);
+  const machine = guiState.machines.find(m => m.id === id);
+  if (machine) renderGuiDetail(machine);
 }
-function renderGuiDetail(node) {
+function renderGuiDetail(machine) {
   $("gui-empty").hidden = true;
   const box = $("gui-detail");
   box.hidden = false;
-  const allow = !!(guiState.data && guiState.data.allow_apply);
-  if (node.kind === "host") {
-    const d = guiState.data;
-    box.innerHTML = `<div class="gui-form"><h2>${esc(d.host)}</h2><p class="sub">${esc(d.os)}</p>
-      <div class="kv">Шлюз<b class="mono">${esc((d.gateways || [])[0] || "нет")}</b></div>
-      <div class="kv">Конфликты<b>${Number(d.conflicts || 0)}</b></div>
-      <div class="kv">Версия<b>${esc(d.version || "")}</b></div>
-      <div class="row"><button class="btn" type="button" data-goto="overview">Обзор</button>
-      <button class="btn" type="button" data-goto="terminal">Терминал</button></div></div>`;
-    box.querySelectorAll("[data-goto]").forEach(btn => btn.addEventListener("click", () => {
-      if (btn.dataset.goto === "terminal") termOpen();
-      else location.hash = "#" + btn.dataset.goto;
-    }));
+  box.innerHTML = `<div class="gui-form"><h2>${esc(machine.name)}</h2>
+    <p class="sub">${esc(machine.kind === "local"
+      ? "Локальный узел · " + (machine.detail || "")
+      : machine.user + "@" + machine.host + ":" + machine.port)}</p>
+    <label>Настройка<select id="gui-menu" class="field">
+      ${machine.kind === "local"
+        ? `<option value="iface">Интерфейсы и сеть</option>
+           <option value="service">Службы и модули</option>
+           <option value="health">Проверка инфраструктуры</option>
+           <option value="terminal">Терминал</option>`
+        : `<option value="probe">Проверить доступность (SSH)</option>
+           <option value="copy">Скопировать адрес</option>`}
+    </select></label>
+    <div id="gui-subpanel"></div>
+    <div class="row"><button class="btn accent" type="button" id="gui-run">Выполнить</button></div></div>`;
+  const menu = $("gui-menu");
+  const render = () => renderGuiSub(machine, menu.value);
+  menu.addEventListener("change", render);
+  render();
+  $("gui-run").addEventListener("click", () => runGui(machine, menu.value));
+}
+function renderGuiSub(machine, kind) {
+  const box = $("gui-subpanel");
+  if (machine.kind === "remote") {
+    box.innerHTML = kind === "probe"
+      ? '<p class="sub">Проверит SSH-доступ и наличие python3 на узле; ничего не меняет.</p>' : "";
     return;
   }
-  if (node.kind === "iface") {
-    const iface = node.data;
-    const has = Object.prototype.hasOwnProperty.call(guiState.overrides, iface.name);
-    box.innerHTML = `<div class="gui-form"><h2>${esc(iface.name)}</h2>
-      <p class="sub">${esc(iface.state || "")} · ${esc((iface.addresses || []).join(", ") || "без адресов")}</p>
-      ${has ? `<div class="kv">Задано<b class="mono">${esc(guiState.overrides[iface.name])}</b></div>` : ""}
-      <label>Действие<select id="gui-action" class="field">
-        <option value="addr">Задать адрес</option>
-        ${has ? '<option value="clear">Сбросить заданную сеть</option>' : ""}
-        <option value="copy">Скопировать имя</option>
+  const d = guiState.status;
+  if (kind === "iface") {
+    const ifaces = (d && d.interfaces) || [];
+    const overrides = (guiState.net && guiState.net.overrides) || {};
+    box.innerHTML = `<label>Интерфейс<select id="gui-iface" class="field">
+        ${ifaces.map(i => `<option value="${esc(i.name)}">${esc(i.name)} · ${esc(i.state)}` +
+          (overrides[i.name] ? " · задано " + esc(overrides[i.name]) : "") + "</option>").join("")}
       </select></label>
-      <label id="gui-cidr-row">Адрес с маской<input id="gui-cidr" class="field mono" placeholder="192.168.100.1/24"></label>
-      <div class="row"><button class="btn accent" type="button" id="gui-run">Выполнить</button></div>
-      <p class="sub">Меняется только conf/network.json (заданная сеть); интерфейс в системе не перенастраивается.</p></div>`;
-    $("gui-action").addEventListener("change", ev => {
+      <label>Действие<select id="gui-iface-action" class="field">
+        <option value="addr">Задать адрес</option><option value="clear">Сбросить заданную сеть</option>
+      </select></label>
+      <label id="gui-cidr-row">Адрес с маской<input id="gui-cidr" class="field mono" placeholder="192.168.100.1/24"></label>`;
+    $("gui-iface-action").addEventListener("change", ev => {
       $("gui-cidr-row").hidden = ev.target.value !== "addr";
     });
-    $("gui-run").addEventListener("click", () => runGuiIface(iface));
+  } else if (kind === "service") {
+    const mods = (d && d.modules) || [];
+    const allow = !!(d && d.allow_apply);
+    box.innerHTML = `<label>Модуль<select id="gui-module" class="field">
+        ${mods.map(m => `<option value="${esc(m.id)}">${esc(m.id)} · ${esc(m.state)}</option>`).join("")}
+      </select></label>
+      <label>Действие<select id="gui-svc-action" class="field">
+        <option value="plan">Показать план</option>
+        ${allow ? '<option value="apply">Применить</option>' : ""}
+        <option value="start">Запустить службу</option>
+        <option value="restart">Перезапустить службу</option>
+        <option value="stop">Остановить службу</option>
+      </select></label>
+      ${allow ? "" : '<p class="sub">Изменения доступны при запуске с --allow-apply.</p>'}`;
+  } else if (kind === "health") {
+    box.innerHTML = '<p class="sub">Проверит все установленные модули (может занять до минуты).</p>';
+  } else if (kind === "terminal") {
+    box.innerHTML = '<p class="sub">Откроет встроенный терминал на этом узле.</p>';
+  }
+}
+async function runGui(machine, kind) {
+  if (machine.kind === "remote") {
+    if (kind === "copy") {
+      try { await navigator.clipboard.writeText(machine.host + ":" + machine.port); toast("Адрес скопирован", "ok"); }
+      catch (e) { toast("Браузер не дал доступ к буферу", "err"); }
+      return;
+    }
+    toast("Проверяю SSH " + machine.name + "…", "");
+    const d = await api("/api/machine/probe?name=" + encodeURIComponent(machine.id), null, 30000);
+    toast(d.error || ("SSH " + machine.name + ": " + (d.ok ? "OK" : "FAIL") + " · " + (d.detail || "")),
+      d.error || !d.ok ? "err" : "ok");
     return;
   }
-  const m = node.data;
-  box.innerHTML = `<div class="gui-form"><h2>${esc(m.id)}</h2><p class="sub">${esc(m.title || "")}</p>
-    <div class="kv">Служба<b class="mono">${esc(m.service || "—")}</b></div>
-    <div class="kv">Состояние<b>${badge(m.state, m.installed)}</b></div>
-    <label>Действие<select id="gui-action" class="field">
-      <option value="plan">Показать план</option>
-      ${allow ? '<option value="apply">Применить</option>' : ""}
-      ${m.service ? '<option value="start">Запустить службу</option><option value="restart">Перезапустить службу</option><option value="stop">Остановить службу</option>' : ""}
-    </select></label>
-    <div class="row"><button class="btn accent" type="button" id="gui-run">Выполнить</button></div>
-    ${allow ? "" : '<p class="sub">Изменения доступны при запуске с --allow-apply.</p>'}</div>`;
-  $("gui-run").addEventListener("click", () => runGuiModule(m));
-}
-async function runGuiIface(iface) {
-  const action = $("gui-action").value;
-  if (action === "copy") {
-    try { await navigator.clipboard.writeText(iface.name); toast("Имя интерфейса скопировано", "ok"); }
-    catch (e) { toast("Браузер не дал доступ к буферу", "err"); }
-    return;
+  if (kind === "iface") {
+    const iface = $("gui-iface").value;
+    const action = $("gui-iface-action").value;
+    const cidr = action === "clear" ? "" : $("gui-cidr").value.trim();
+    if (action === "addr" && !cidr) { toast("Введите адрес с маской", "warn"); return; }
+    const d = await api("/api/network", {method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({iface, cidr})});
+    toast(d.error || (cidr ? "Сохранено: " + iface + " = " + cidr : "Сброшено: " + iface), d.error ? "err" : "ok");
+    loadNet(); loadGui(); load();
+  } else if (kind === "service") {
+    const id = $("gui-module").value;
+    const action = $("gui-svc-action").value;
+    if (action === "plan") { plan(id); return; }
+    if (action === "apply") { await apply(id); loadGui(); return; }
+    await svc(id, action);
+    loadGui();
+  } else if (kind === "health") {
+    location.hash = "#health";
+    checkHealth();
+  } else if (kind === "terminal") {
+    termOpen();
   }
-  const cidr = action === "clear" ? "" : $("gui-cidr").value.trim();
-  if (action === "addr" && !cidr) { toast("Введите адрес с маской", "warn"); return; }
-  const d = await api("/api/network", {method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({iface: iface.name, cidr})});
-  toast(d.error || (cidr ? "Сохранено: " + iface.name + " = " + cidr : "Сброшено: " + iface.name),
-    d.error ? "err" : "ok");
-  loadNet(); loadGui(); load();
-}
-async function runGuiModule(m) {
-  const action = $("gui-action").value;
-  if (action === "plan") { plan(m.id); return; }
-  if (action === "apply") { await apply(m.id); loadGui(); return; }
-  await svc(m.id, action);
-  loadGui();
 }
 $("gui-refresh").addEventListener("click", loadGui);
 
@@ -1979,6 +1992,40 @@ def actions_payload(limit: int = 50) -> dict:
         pass
     entries.reverse()
     return {"path": str(ACTION_LOG), "entries": entries}
+
+
+def machines_payload() -> dict:
+    """Машины для схемы GUI-настройки: этот узел и узлы стенда из инвентаря."""
+    from core.cli import DEFAULT_INVENTORY
+    from core.inventory import load_inventory
+    from core.system import detect_system
+
+    system = detect_system()
+    machines = [{
+        "id": "local", "name": system.hostname, "kind": "local",
+        "host": "127.0.0.1", "user": "", "port": 0, "detail": system.label,
+    }]
+    for node in load_inventory(DEFAULT_INVENTORY):
+        machines.append({
+            "id": node.name, "name": node.name, "kind": "remote",
+            "host": node.host, "user": node.user, "port": node.port,
+            "detail": "ключ" if node.key else ("пароль" if node.password else "без входа"),
+        })
+    return {"machines": machines}
+
+
+def machine_probe(name: str) -> dict:
+    """Доступность узла стенда по SSH (только чтение, ничего не меняет)."""
+    from core.cli import DEFAULT_INVENTORY
+    from core.inventory import load_inventory
+    from core.remote import RemoteHost
+
+    node = next((item for item in load_inventory(DEFAULT_INVENTORY) if item.name == name), None)
+    if node is None:
+        return {"error": f"узел {name!r} не найден в инвентаре"}
+    ok, detail = RemoteHost(node).probe()
+    log_action("probe", name, ok, detail)
+    return {"ok": ok, "detail": detail}
 
 
 def _plan_dict(changeset) -> dict:
@@ -2435,6 +2482,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._safe(metrics_payload)
         if path == "/api/actions":
             return self._safe(actions_payload)
+        if path == "/api/machines":
+            return self._safe(machines_payload)
+        if path == "/api/machine/probe":
+            query = parse_qs(urlparse(self.path).query)
+            name = (query.get("name") or [""])[0]
+            return self._safe(lambda: machine_probe(name), error_code=400)
         if path == "/api/plan-all":
             return self._heavy(plan_all_payload)
         if path == "/api/terminal/output":

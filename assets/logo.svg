@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-label="ULIM — минималистичная собака">
+  <style>
+    .ink { color: #2f5fd0; }
+    @media (prefers-color-scheme: dark) { .ink { color: #7fa3ff; } }
+  </style>
+  <g class="ink" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linejoin="round">
+    <path d="M13 21c0-6.5 4.8-11.5 11-11.5S35 14.5 35 21v2.5c0 7.4-4.8 12.5-11 12.5s-11-5.1-11-12.5z"/>
+  </g>
+  <g class="ink" fill="currentColor">
+    <path d="M14.5 14.5 L10.5 5.5 L21 10.5 Z"/>
+    <path d="M33.5 14.5 L37.5 5.5 L27 10.5 Z"/>
+    <circle cx="19.5" cy="23" r="1.9"/>
+    <circle cx="28.5" cy="23" r="1.9"/>
+    <path d="M24 29 l-2.4 -2.6 h4.8 z"/>
+  </g>
+</svg>

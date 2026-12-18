@@ -1,0 +1,26 @@
+[Unit]
+Description=ULIM Web — веб-панель инфраструктуры
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vlad
+Group=vlad
+WorkingDirectory=/home/vlad/Рабочий стол/Проекты/linux-infra-manager
+ExecStart=/usr/bin/python3 "/home/vlad/Рабочий стол/Проекты/linux-infra-manager/bin/ulim" web --listen 127.0.0.1 --port 9090
+Restart=on-failure
+RestartSec=3
+
+# Ограничения: панель только читает систему и пишет свои файлы в домашний каталог.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

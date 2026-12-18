@@ -873,8 +873,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--listen", default="127.0.0.1",
                    help="адрес (по умолчанию только localhost)")
     p.add_argument("--password", default="", help="пароль (по умолчанию из web.pass)")
+    p.add_argument("--tls-cert", default="", help="TLS-сертификат (PEM) для HTTPS")
+    p.add_argument("--tls-key", default="", help="TLS-ключ (PEM) для HTTPS")
     p.add_argument("--allow-apply", action="store_true",
-                   help="разрешить применение модулей из веба (нужен root)")
+                   help="разрешить применение модулей (нужен root) и терминал из веба")
     p.set_defaults(func=cmd_web)
 
     p = sub.add_parser("tui", help="полноэкранный интерфейс")
@@ -886,7 +888,8 @@ def cmd_web(args) -> int:
     from web.server import serve
 
     return serve(args.listen, args.port,
-                 allow_apply=args.allow_apply, password=args.password)
+                 allow_apply=args.allow_apply, password=args.password,
+                 tls_cert=args.tls_cert, tls_key=args.tls_key)
 
 
 def cmd_tui(args) -> int:

@@ -6,3 +6,4 @@ out/
 *.log
 conf/inventory.conf
 conf/proxmox.conf
+.directory

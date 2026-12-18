@@ -10,16 +10,23 @@
 """
 from __future__ import annotations
 
+import atexit
 import base64
 import hmac
 import json
 import os
+import pty
 import re
 import secrets
+import signal
+import ssl
+import subprocess
 import threading
+import time
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 PASSWORD_FILE = Path.home() / ".config" / "ulim" / "web.pass"
 USER = "admin"
@@ -31,197 +38,1454 @@ IFACE_MAX_LEN = 15
 # чтобы параллельные запросы не перезаписывали бэкапы/state/network.json.
 MUTATION_LOCK = threading.Lock()
 
-HTML = """<!doctype html>
+HTML = r"""<!doctype html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<title>ULIM</title>
+<title>ULIM · панель управления</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='12' fill='%232f5fd0'/%3E%3Cpath d='M13 21c0-6.5 4.8-11.5 11-11.5S35 14.5 35 21v2.5c0 7.4-4.8 12.5-11 12.5s-11-5.1-11-12.5z' fill='none' stroke='white' stroke-width='3.4' stroke-linejoin='round'/%3E%3Cpath d='M14.5 14.5 L10.5 5.5 L21 10.5 Z' fill='white'/%3E%3Cpath d='M33.5 14.5 L37.5 5.5 L27 10.5 Z' fill='white'/%3E%3Ccircle cx='19.5' cy='23' r='1.9' fill='white'/%3E%3Ccircle cx='28.5' cy='23' r='1.9' fill='white'/%3E%3Cpath d='M24 29 l-2.4 -2.6 h4.8 z' fill='white'/%3E%3C/svg%3E">
+<script>
+(function () {
+  var t = null;
+  try { t = localStorage.getItem('ulim-theme'); } catch (e) {}
+  if (t !== 'light' && t !== 'dark') {
+    t = window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+  document.documentElement.dataset.theme = t;
+})();
+</script>
 <style>
- body { font-family: system-ui, sans-serif; margin: 0; background: #101418; color: #dde3ea; }
- header { padding: 14px 22px; background: #151b22; border-bottom: 1px solid #232c36;
-          display: flex; gap: 14px; align-items: baseline; }
- header b { font-size: 20px; } header span { color: #7f8c9b; }
- main { padding: 18px 22px; display: grid; gap: 16px; max-width: 1200px; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); }
- .card { background: #151b22; border: 1px solid #232c36; border-radius: 10px; padding: 14px 18px; }
- .wide { grid-column: 1 / -1; }
- .card h2 { margin: 0 0 10px; font-size: 14px; color: #7f8c9b; text-transform: uppercase; letter-spacing: .08em; }
- table { width: 100%; border-collapse: collapse; font-size: 14px; }
- th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid #1d2530; }
- th { color: #7f8c9b; font-weight: 500; }
- .ok { color: #46d98a; } .bad { color: #ef6b6b; } .dim { color: #7f8c9b; }
- button, input, select { background: #223247; color: #dde3ea; border: 1px solid #2f4460;
-          border-radius: 6px; padding: 4px 10px; cursor: pointer; font-size: 13px; }
- input, select { background: #101418; cursor: text; }
- button:hover { background: #2b3f5a; }
- button.small { padding: 2px 7px; font-size: 12px; }
- #msg { color: #f0c674; min-height: 1em; margin: 6px 0; }
- pre { background: #0c1014; border: 1px solid #1d2530; border-radius: 8px; padding: 10px;
-       max-height: 340px; overflow: auto; font-size: 12px; white-space: pre-wrap; }
- .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+:root {
+  --bg: #f5f6f8;
+  --surface: #ffffff;
+  --surface-2: #fafbfc;
+  --ink: #1b222c;
+  --muted: #66717e;
+  --faint: #98a1ab;
+  --line: #e4e7eb;
+  --line-strong: #d2d7dd;
+  --accent: #2f5fd0;
+  --accent-ink: #ffffff;
+  --accent-tint: rgba(47, 95, 208, .09);
+  --ok: #1c7c4a; --ok-dot: #24a35f; --ok-tint: rgba(36, 163, 95, .10);
+  --warn: #8a5d00; --warn-dot: #d29a12; --warn-tint: rgba(210, 154, 18, .14);
+  --bad: #b02a2f; --bad-dot: #e0494e; --bad-tint: rgba(224, 73, 78, .10);
+  --shadow: 0 18px 44px rgba(16, 24, 40, .18), 0 2px 8px rgba(16, 24, 40, .08);
+  --radius: 9px;
+  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", "Noto Sans", sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+[data-theme="dark"] {
+  --bg: #0e1116;
+  --surface: #141920;
+  --surface-2: #10151b;
+  --ink: #e6eaf0;
+  --muted: #8f99a6;
+  --faint: #6b7683;
+  --line: #222a34;
+  --line-strong: #303b47;
+  --accent: #7fa3ff;
+  --accent-ink: #0d1117;
+  --accent-tint: rgba(127, 163, 255, .12);
+  --ok: #57cf8e; --ok-dot: #3ecb80; --ok-tint: rgba(62, 203, 128, .12);
+  --warn: #e6bd63; --warn-dot: #e0aa2e; --warn-tint: rgba(224, 170, 46, .12);
+  --bad: #ff8a8f; --bad-dot: #f4595e; --bad-tint: rgba(244, 89, 94, .13);
+  --shadow: 0 18px 44px rgba(0, 0, 0, .55), 0 2px 8px rgba(0, 0, 0, .4);
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 14px/1.45 var(--sans);
+  -webkit-font-smoothing: antialiased;
+}
+::selection { background: var(--accent-tint); color: var(--ink); }
+* { scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+*::-webkit-scrollbar { width: 10px; height: 10px; }
+*::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 99px; border: 3px solid var(--bg); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+a { color: var(--accent); text-underline-offset: 3px; }
+.mono { font-family: var(--mono); font-size: .92em; font-variant-numeric: tabular-nums; }
+.dim { color: var(--muted); }
+svg { flex: none; }
+
+/* ---- каркас ---------------------------------------------------- */
+.app { display: grid; grid-template-columns: 236px minmax(0, 1fr); min-height: 100dvh; }
+.sidebar {
+  position: sticky; top: 0; height: 100dvh; display: flex; flex-direction: column;
+  padding: 18px 14px 14px; background: var(--surface); border-right: 1px solid var(--line);
+}
+.brand { display: flex; align-items: center; gap: 10px; padding: 2px 8px 20px; }
+.mark {
+  width: 30px; height: 30px; border-radius: 8px; background: var(--accent); color: var(--accent-ink);
+  display: grid; place-items: center;
+}
+.brand-text { display: grid; line-height: 1.15; }
+.brand-text strong { font-size: 15px; letter-spacing: .02em; }
+.brand-text small { color: var(--muted); font-size: 11px; }
+.nav { display: grid; gap: 2px; }
+.nav a, .nav button {
+  display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 7px;
+  color: var(--muted); text-decoration: none; font-size: 13.5px; transition: background .15s, color .15s;
+  width: 100%; border: 0; background: none; font-family: inherit; cursor: pointer; text-align: left;
+}
+.nav a:hover, .nav button:hover { background: var(--surface-2); color: var(--ink); }
+.nav a[aria-current="page"] { background: var(--accent-tint); color: var(--accent); font-weight: 560; }
+.sidebar-foot { margin-top: auto; display: grid; gap: 10px; padding: 10px 8px 0; border-top: 1px solid var(--line); }
+.node-line { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted); min-width: 0; }
+.node-line span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.foot-row { display: flex; align-items: center; justify-content: space-between; }
+.ver { font: 11.5px var(--mono); color: var(--faint); }
+
+.content { display: flex; flex-direction: column; min-width: 0; }
+.topbar {
+  position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 14px;
+  padding: 10px 28px; background: var(--bg); border-bottom: 1px solid var(--line);
+}
+.crumbs { font-size: 13px; color: var(--muted); white-space: nowrap; }
+.crumbs b { color: var(--ink); font-weight: 560; }
+.chips { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.chip {
+  display: inline-flex; align-items: center; gap: 7px; height: 28px; padding: 0 10px;
+  border: 1px solid var(--line); border-radius: 99px; background: var(--surface); font-size: 12px;
+}
+.chip-k { color: var(--muted); }
+.chip-v { font-weight: 560; font-variant-numeric: tabular-nums; }
+.chip.is-warn { border-color: color-mix(in srgb, var(--warn-dot) 45%, var(--line)); background: var(--warn-tint); color: var(--warn); }
+.chip.is-warn .chip-k { color: inherit; opacity: .8; }
+.brand-mini { display: none; font-weight: 650; letter-spacing: .02em; }
+.nav-mobile { display: none; }
+
+.main { padding: 24px 28px 40px; width: 100%; max-width: 1240px; }
+.view[hidden] { display: none; }
+.view { animation: view-in .18s ease-out; }
+@keyframes view-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
+.page-head { display: flex; align-items: end; justify-content: space-between; gap: 16px; margin: 0 0 18px; flex-wrap: wrap; }
+.page-head h1 { margin: 0; font-size: 19px; font-weight: 620; letter-spacing: -.015em; }
+.page-head p { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
+
+/* ---- панели ---------------------------------------------------- */
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; align-items: start; }
+.panel {
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+  min-width: 0; overflow: hidden;
+}
+.panel.wide { grid-column: 1 / -1; }
+.panel-head {
+  display: flex; align-items: center; gap: 10px; justify-content: space-between;
+  padding: 12px 16px; border-bottom: 1px solid var(--line); min-height: 46px;
+}
+.panel-head h2 { margin: 0; font-size: 13px; font-weight: 620; letter-spacing: -.005em; }
+.panel-head .hint { color: var(--faint); font-size: 12px; }
+.panel-body { padding: 14px 16px; }
+.panel-body.tight { padding: 0; }
+.empty { margin: 0; color: var(--faint); font-size: 13px; padding: 14px 16px; }
+.stack { display: grid; gap: 8px; padding: 12px 16px; }
+
+/* ---- таблицы --------------------------------------------------- */
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { text-align: left; padding: 8px 16px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+tr:last-child td { border-bottom: 0; }
+th {
+  font-size: 11.5px; font-weight: 540; color: var(--muted); padding-top: 9px; padding-bottom: 9px;
+  border-bottom: 1px solid var(--line); white-space: nowrap;
+}
+tbody tr { transition: background .12s; }
+tbody tr:hover { background: var(--surface-2); }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.mod-cell { min-width: 150px; }
+.mod-name { font-weight: 560; }
+.mod-title { color: var(--faint); font-size: 11.5px; }
+.svc { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+.actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+td.actions-cell { text-align: right; }
+.addr { display: inline-block; font-family: var(--mono); font-size: 12px; color: var(--ink); background: var(--surface-2); border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; margin: 1px 2px 1px 0; }
+tr.skeleton td { padding: 12px 16px; }
+.skel {
+  height: 10px; border-radius: 4px; width: 55%;
+  background: linear-gradient(90deg, var(--line) 0%, var(--surface-2) 50%, var(--line) 100%);
+  background-size: 200% 100%; animation: shimmer 1.4s linear infinite;
+}
+@keyframes shimmer { to { background-position: -200% 0; } }
+
+/* ---- значки и кнопки ------------------------------------------- */
+.badge {
+  display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px 2px 7px;
+  border-radius: 99px; font-size: 11.5px; font-weight: 540; white-space: nowrap;
+}
+.badge .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.badge.ok { color: var(--ok); background: var(--ok-tint); }
+.badge.warn { color: var(--warn); background: var(--warn-tint); }
+.badge.bad { color: var(--bad); background: var(--bad-tint); }
+.badge.dim { color: var(--muted); background: var(--surface-2); border: 1px solid var(--line); }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); display: inline-block; }
+.dot.ok { background: var(--ok-dot); } .dot.bad { background: var(--bad-dot); }
+
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  height: 28px; padding: 0 11px; border-radius: 7px; border: 1px solid var(--line-strong);
+  background: var(--surface); color: var(--ink); font: 12.5px/1 var(--sans); cursor: pointer;
+  transition: background .13s, border-color .13s, color .13s;
+}
+.btn:hover { background: var(--surface-2); border-color: var(--muted); }
+.btn:active { transform: translateY(1px); }
+.btn.small { height: 25px; padding: 0 8px; font-size: 12px; }
+.btn.accent { background: var(--accent-tint); border-color: color-mix(in srgb, var(--accent) 35%, var(--line)); color: var(--accent); }
+.btn.accent:hover { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.btn.danger { color: var(--bad); border-color: color-mix(in srgb, var(--bad-dot) 35%, var(--line)); background: var(--bad-tint); }
+.btn.danger:hover { background: color-mix(in srgb, var(--bad-dot) 18%, transparent); }
+.btn:disabled { opacity: .45; cursor: not-allowed; }
+.icon-btn {
+  display: inline-grid; place-items: center; width: 28px; height: 28px; padding: 0;
+  border: 1px solid transparent; border-radius: 7px; background: transparent;
+  color: var(--muted); cursor: pointer; transition: background .13s, color .13s;
+}
+.icon-btn:hover { background: var(--surface-2); color: var(--ink); }
+.icon-btn.bordered { border-color: var(--line); background: var(--surface); }
+.icon-btn.small { width: 25px; height: 25px; }
+.icon-btn.danger:hover { color: var(--bad); background: var(--bad-tint); }
+.spin { animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* ---- поиск и фильтры ------------------------------------------- */
+.toolbar { display: flex; align-items: center; gap: 8px; margin: 0 0 14px; flex-wrap: wrap; }
+.search {
+  display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 10px;
+  border: 1px solid var(--line-strong); border-radius: 7px; background: var(--surface); color: var(--muted);
+  flex: 1 1 220px; max-width: 320px; transition: border-color .13s;
+}
+.search:focus-within { border-color: var(--accent); }
+.search input { border: 0; outline: 0; background: transparent; color: var(--ink); font: 13px var(--sans); width: 100%; }
+.search input::placeholder { color: var(--faint); }
+.segmented { display: inline-flex; padding: 2px; gap: 2px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
+.segmented button {
+  height: 24px; padding: 0 9px; border: 0; border-radius: 6px; background: transparent;
+  color: var(--muted); font: 12px var(--sans); cursor: pointer;
+}
+.segmented button[aria-pressed="true"] { background: var(--accent-tint); color: var(--accent); font-weight: 560; }
+.toolbar .spacer { margin-left: auto; }
+
+/* ---- обзор ------------------------------------------------------ */
+.host-line { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.host-line h1 { margin: 0; font-size: 19px; font-weight: 620; letter-spacing: -.015em; }
+.host-os { color: var(--muted); font-size: 13px; }
+.net-list { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; min-height: 24px; }
+.net-chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-2); font: 12px var(--mono); }
+.net-chip b { font-weight: 560; color: var(--accent); }
+.net-path { color: var(--faint); font: 11.5px var(--mono); word-break: break-all; }
+.net-form { display: grid; grid-template-columns: minmax(120px, 1fr) minmax(150px, 1.4fr) auto auto; gap: 8px; align-items: center; }
+.field {
+  height: 30px; padding: 0 9px; border: 1px solid var(--line-strong); border-radius: 7px;
+  background: var(--surface); color: var(--ink); font: 13px var(--sans); min-width: 0;
+}
+.field.mono { font-family: var(--mono); font-size: 12.5px; }
+.field:focus { outline: 0; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-tint); }
+select.field { cursor: pointer; }
+.topology-line { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
+.conflict-list { margin: 10px 0 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+.conflict-list li { display: flex; gap: 8px; align-items: baseline; font-size: 12.5px; }
+.conflict-list .sev { font: 10.5px var(--mono); text-transform: uppercase; color: var(--warn); }
+
+/* ---- метрики ---------------------------------------------------- */
+.metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 18px; padding: 14px 16px; }
+.metric-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--muted); }
+.metric-head b { color: var(--ink); font: 600 13px var(--sans); font-variant-numeric: tabular-nums; }
+.bar { height: 5px; border-radius: 99px; background: var(--line); overflow: hidden; margin-top: 7px; }
+.bar i { display: block; height: 100%; width: 0; border-radius: inherit; background: var(--accent); transition: width .4s ease; }
+.bar i.warn { background: var(--warn-dot); }
+.bar i.bad { background: var(--bad-dot); }
+.metric-foot { color: var(--faint); font: 11px var(--mono); margin-top: 6px; }
+
+/* ---- граф топологии -------------------------------------------- */
+.topo-wrap { height: 460px; overflow: hidden; cursor: grab; touch-action: none; position: relative; }
+.topo-wrap.grabbing { cursor: grabbing; }
+.topo-wrap svg { width: 100%; height: 100%; display: block; }
+.topo-controls { margin-left: auto; display: flex; align-items: center; gap: 2px; }
+.topo-zoom-level { font: 11px var(--mono); color: var(--muted); min-width: 40px; text-align: center; font-variant-numeric: tabular-nums; }
+.topo-edge { fill: none; stroke-width: 1.1; opacity: .8; transition: opacity .15s, stroke-width .15s; }
+.topo-edge.hot { opacity: 1 !important; stroke-width: 2 !important; }
+.topo-edge.cold { opacity: .05 !important; }
+.topo-kind { font: 10px var(--mono); letter-spacing: .02em; }
+.topo-node rect { fill: var(--surface); stroke: var(--line-strong); stroke-width: 1; }
+.topo-node text { fill: var(--ink); font: 10.5px var(--sans); }
+.topo-node.assumed rect { stroke: var(--warn-dot); }
+.topo-node.unknown rect { stroke-dasharray: 3 2; }
+.topo-node.unknown text { fill: var(--faint); }
+.topo-node:hover rect { fill: var(--accent-tint); stroke: var(--accent); }
+.topo-legend { display: flex; gap: 14px; flex-wrap: wrap; padding: 0 16px 12px; color: var(--muted); font-size: 11.5px; }
+.topo-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.topo-legend i { width: 9px; height: 9px; border-radius: 3px; border: 1px solid var(--line-strong); }
+.topo-legend i.assumed { border-color: var(--warn-dot); }
+.topo-legend i.unknown { border-style: dashed; }
+
+/* ---- проверка и логи -------------------------------------------- */
+.check-row { display: flex; align-items: center; gap: 9px; padding: 7px 16px; border-bottom: 1px solid var(--line); }
+.check-row:last-child { border-bottom: 0; }
+.check-row .name { font-weight: 560; font-size: 12.5px; }
+.check-detail { margin: 0; padding: 0 0 8px 44px; list-style: none; display: grid; gap: 2px; }
+.check-detail li { font: 11.5px var(--mono); color: var(--bad); overflow-wrap: anywhere; }
+pre {
+  margin: 0; padding: 14px 16px; background: var(--surface-2); color: var(--ink);
+  font: 12px/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere;
+  max-height: 460px; overflow: auto; tab-size: 2;
+}
+.log-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+.log-head .path { font: 11.5px var(--mono); color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---- панель плана ----------------------------------------------- */
+.scrim {
+  position: fixed; inset: 0; z-index: 40; background: rgba(10, 14, 20, .35);
+  opacity: 0; pointer-events: none; transition: opacity .22s ease;
+}
+.scrim.open { opacity: 1; pointer-events: auto; }
+.drawer {
+  position: fixed; top: 0; right: 0; bottom: 0; z-index: 50; width: min(620px, 100vw);
+  display: flex; flex-direction: column; background: var(--surface); border-left: 1px solid var(--line);
+  box-shadow: var(--shadow); transform: translateX(102%); visibility: hidden;
+  transition: transform .24s cubic-bezier(.22, 1, .36, 1), visibility 0s .24s;
+}
+.drawer.open { transform: none; visibility: visible; transition: transform .24s cubic-bezier(.22, 1, .36, 1); }
+.drawer-head { display: flex; align-items: start; justify-content: space-between; gap: 12px; padding: 16px 18px 14px; border-bottom: 1px solid var(--line); }
+.drawer-head h2 { margin: 1px 0 0; font-size: 15px; font-weight: 620; }
+.eyebrow { font-size: 11px; color: var(--faint); letter-spacing: .01em; }
+.drawer pre { flex: 1; max-height: none; border-top: 0; }
+.drawer-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 18px; border-top: 1px solid var(--line); }
+
+/* ---- терминал (левый док) --------------------------------------- */
+.term-drawer {
+  position: fixed; top: 0; left: 0; bottom: 0; z-index: 50; width: min(560px, 100vw);
+  display: flex; flex-direction: column; background: var(--surface);
+  border-right: 1px solid var(--line); box-shadow: var(--shadow);
+  transform: translateX(-102%); visibility: hidden;
+  transition: transform .24s cubic-bezier(.22, 1, .36, 1), visibility 0s .24s;
+}
+.term-drawer.open { transform: none; visibility: visible; transition: transform .24s cubic-bezier(.22, 1, .36, 1); }
+.term-actions { display: flex; gap: 2px; }
+.term-output {
+  flex: 1; max-height: none; margin: 0; border-radius: 0; background: var(--surface-2);
+  font-size: 12px; padding: 12px 14px;
+}
+.term-form { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--line); }
+.term-prompt { font: 12px var(--mono); color: var(--accent); }
+.term-input {
+  flex: 1; height: 30px; padding: 0 9px; border: 1px solid var(--line-strong); border-radius: 7px;
+  background: var(--surface); color: var(--ink); font: 12.5px var(--mono); min-width: 0;
+}
+.term-input:focus { outline: 0; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-tint); }
+.term-tabs { display: flex; align-items: center; gap: 2px; padding: 6px 10px 0; border-bottom: 1px solid var(--line); overflow-x: auto; }
+.term-tab {
+  display: inline-flex; align-items: center; gap: 6px; padding: 5px 8px 6px;
+  border: 0; border-bottom: 2px solid transparent; background: none; color: var(--muted);
+  font: 11.5px var(--mono); cursor: pointer; white-space: nowrap;
+}
+.term-tab.active { color: var(--ink); border-bottom-color: var(--accent); }
+.term-tab.dead { color: var(--faint); text-decoration: line-through; }
+.term-tab .x { border: 0; background: none; color: inherit; cursor: pointer; padding: 0 2px; font-size: 12px; line-height: 1; }
+.term-tab .x:hover { color: var(--bad); }
+.term-tab-add { border: 0; background: none; color: var(--muted); cursor: pointer; font-size: 14px; padding: 2px 7px 6px; }
+.term-tab-add:hover { color: var(--ink); }
+.only-mobile { display: none; }
+
+/* ---- мобильные карточки таблиц ----------------------------------- */
+@media (max-width: 720px) {
+  .table-cards thead { display: none; }
+  .table-cards, .table-cards tbody, .table-cards tr, .table-cards td { display: block; width: 100%; }
+  .table-cards tr { padding: 10px 14px; border-bottom: 1px solid var(--line); }
+  .table-cards tr:last-child { border-bottom: 0; }
+  .table-cards td { border: 0; padding: 3px 0; display: flex; gap: 12px; justify-content: space-between; align-items: center; }
+  .table-cards td::before { content: attr(data-label); color: var(--muted); font-size: 11.5px; flex: none; }
+  .table-cards td:first-child { padding-bottom: 7px; }
+  .table-cards td:first-child::before { display: none; }
+  .table-cards td.actions-cell { justify-content: flex-start; padding-top: 7px; }
+  .table-cards td.actions-cell::before { display: none; }
+  .table-cards .actions { justify-content: flex-start; }
+}
+
+/* ---- тосты ------------------------------------------------------ */
+.toasts { position: fixed; left: 18px; bottom: 18px; z-index: 60; display: grid; gap: 8px; max-width: min(420px, calc(100vw - 36px)); }
+.toast {
+  display: flex; gap: 9px; align-items: start; padding: 10px 12px; border-radius: 8px;
+  background: var(--surface); border: 1px solid var(--line); box-shadow: var(--shadow);
+  font-size: 12.5px; animation: toast-in .2s ease-out;
+}
+.toast::before { content: ""; width: 7px; height: 7px; border-radius: 50%; margin-top: 5px; flex: none; background: var(--faint); }
+.toast.ok::before { background: var(--ok-dot); }
+.toast.err::before { background: var(--bad-dot); }
+.toast.warn::before { background: var(--warn-dot); }
+@keyframes toast-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
+@media (max-width: 900px) {
+  .app { grid-template-columns: 1fr; }
+  .sidebar { display: none; }
+  .topbar { flex-wrap: wrap; padding: 10px 14px; gap: 8px; }
+  .brand-mini { display: inline-flex; align-items: center; gap: 5px; }
+  .nav-mobile { display: flex; gap: 2px; overflow-x: auto; width: 100%; order: 3; }
+  .nav-mobile a { padding: 5px 9px; border-radius: 6px; color: var(--muted); text-decoration: none; font-size: 13px; white-space: nowrap; }
+  .nav-mobile a[aria-current="page"] { background: var(--accent-tint); color: var(--accent); font-weight: 560; }
+  .chips { margin-left: auto; }
+  .chip { display: none; }
+  .chip.is-warn { display: inline-flex; }
+  .main { padding: 18px 14px 32px; }
+  .topo-wrap { height: 360px; }
+  .net-form { grid-template-columns: 1fr 1fr; }
+  .net-form .btn { width: 100%; }
+  .only-mobile { display: inline-grid; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; }
+}
 </style>
 </head>
 <body>
-<header><b>ULIM</b><span>Universal Linux Infrastructure Manager</span></header>
-<main>
- <div class="card"><h2>Узел</h2><div id="host" class="dim">загрузка...</div></div>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <span class="mark" aria-hidden="true">
+        <svg width="19" height="19" viewBox="0 0 48 48" fill="none">
+          <path d="M13 21c0-6.5 4.8-11.5 11-11.5S35 14.5 35 21v2.5c0 7.4-4.8 12.5-11 12.5s-11-5.1-11-12.5z" stroke="currentColor" stroke-width="3.4" stroke-linejoin="round"/>
+          <path d="M14.5 14.5 L10.5 5.5 L21 10.5 Z" fill="currentColor"/>
+          <path d="M33.5 14.5 L37.5 5.5 L27 10.5 Z" fill="currentColor"/>
+          <circle cx="19.5" cy="23" r="1.9" fill="currentColor"/>
+          <circle cx="28.5" cy="23" r="1.9" fill="currentColor"/>
+          <path d="M24 29 l-2.4 -2.6 h4.8 z" fill="currentColor"/>
+        </svg>
+      </span>
+      <span class="brand-text"><strong>ULIM</strong><small>Infrastructure Manager</small></span>
+    </div>
+    <nav class="nav" aria-label="Разделы">
+      <a href="#overview" data-section="overview">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/></svg>
+        Обзор
+      </a>
+      <a href="#modules" data-section="modules">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M4 7.5l8 4.5 8-4.5"/><path d="M12 12v9"/></svg>
+        Модули
+      </a>
+      <a href="#health" data-section="health">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2.5-6 4 12 2.5-6H21"/></svg>
+        Проверка
+      </a>
+      <a href="#logs" data-section="logs">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M7 9.5l3 2.5-3 2.5"/><path d="M12.5 15h4"/></svg>
+        Логи
+      </a>
+      <a href="#journal" data-section="journal">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4" cy="6" r="1.1" fill="currentColor"/><circle cx="4" cy="12" r="1.1" fill="currentColor"/><circle cx="4" cy="18" r="1.1" fill="currentColor"/></svg>
+        Журнал
+      </a>
+      <button type="button" id="terminal-toggle">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7l4.5 5L5 17"/><path d="M12.5 17H19"/></svg>
+        Терминал
+      </button>
+    </nav>
+    <div class="sidebar-foot">
+      <div class="node-line"><span class="dot" id="side-state"></span><span id="side-host">узел не обнаружен</span></div>
+      <div class="foot-row">
+        <span class="ver" id="version">ULIM</span>
+        <button class="icon-btn" id="theme-toggle" type="button" aria-label="Переключить тему">
+          <svg class="ic-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13.5A8 8 0 1 1 10.5 4a6.5 6.5 0 0 0 9.5 9.5z"/></svg>
+          <svg class="ic-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+        </button>
+      </div>
+    </div>
+  </aside>
 
- <div class="card"><h2>Задать сеть</h2>
-   <div id="netlist" class="dim">...</div>
-   <div class="row">
-     <select id="iface"></select>
-     <input id="cidr" placeholder="192.168.100.1/24" size="18">
-     <button onclick="setNet()">Задать</button>
-     <button onclick="clearNet()">Сбросить</button>
-   </div>
- </div>
+  <div class="content">
+    <header class="topbar">
+      <span class="brand-mini">
+        <svg width="15" height="15" viewBox="0 0 48 48" fill="none" aria-hidden="true">
+          <path d="M13 21c0-6.5 4.8-11.5 11-11.5S35 14.5 35 21v2.5c0 7.4-4.8 12.5-11 12.5s-11-5.1-11-12.5z" stroke="currentColor" stroke-width="3.4" stroke-linejoin="round"/>
+          <path d="M14.5 14.5 L10.5 5.5 L21 10.5 Z" fill="currentColor"/>
+          <path d="M33.5 14.5 L37.5 5.5 L27 10.5 Z" fill="currentColor"/>
+          <circle cx="19.5" cy="23" r="1.9" fill="currentColor"/>
+          <circle cx="28.5" cy="23" r="1.9" fill="currentColor"/>
+          <path d="M24 29 l-2.4 -2.6 h4.8 z" fill="currentColor"/>
+        </svg>
+        ULIM
+      </span>
+      <span class="crumbs"><b id="section-title">Обзор</b></span>
+      <div class="chips">
+        <span class="chip" title="Шлюз по умолчанию"><span class="chip-k">шлюз</span><span class="chip-v mono" id="chip-gw">…</span></span>
+        <span class="chip" id="chip-conflicts" title="Конфликты топологии"><span class="chip-k">конфликты</span><span class="chip-v" id="chip-conflicts-v">…</span></span>
+        <button class="icon-btn bordered only-mobile" id="terminal-toggle-mobile" type="button" aria-label="Терминал">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7l4.5 5L5 17"/><path d="M12.5 17H19"/></svg>
+        </button>
+        <button class="icon-btn bordered" id="refresh" type="button" aria-label="Обновить данные">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 5v5h-5"/><path d="M20 10a8 8 0 1 1-2.34-5.66L20 5"/></svg>
+        </button>
+      </div>
+      <nav class="nav-mobile" aria-label="Разделы">
+        <a href="#overview" data-section="overview">Обзор</a>
+        <a href="#modules" data-section="modules">Модули</a>
+        <a href="#health" data-section="health">Проверка</a>
+        <a href="#logs" data-section="logs">Логи</a>
+        <a href="#journal" data-section="journal">Журнал</a>
+      </nav>
+    </header>
 
- <div class="card wide"><h2>Интерфейсы</h2><table id="ifaces"></table></div>
+    <main class="main">
+      <section class="view" id="view-overview" data-view="overview">
+        <div class="page-head">
+          <div>
+            <div class="host-line"><h1 id="host">загрузка…</h1><span class="host-os" id="host-os"></span></div>
+            <p>Состояние узла, интерфейсы и заданная сеть</p>
+          </div>
+        </div>
+        <div class="grid">
+          <div class="panel wide metrics" id="metrics">
+            <div class="metric">
+              <div class="metric-head"><span>CPU</span><b id="m-cpu">…</b></div>
+              <div class="bar"><i id="m-cpu-bar"></i></div>
+              <div class="metric-foot" id="m-load">load …</div>
+            </div>
+            <div class="metric">
+              <div class="metric-head"><span>Память</span><b id="m-mem">…</b></div>
+              <div class="bar"><i id="m-mem-bar"></i></div>
+              <div class="metric-foot" id="m-mem-foot">…</div>
+            </div>
+            <div class="metric">
+              <div class="metric-head"><span>Диск /</span><b id="m-disk">…</b></div>
+              <div class="bar"><i id="m-disk-bar"></i></div>
+              <div class="metric-foot" id="m-disk-foot">…</div>
+            </div>
+            <div class="metric">
+              <div class="metric-head"><span>Система</span><b id="m-uptime">…</b></div>
+              <div class="metric-foot" id="m-version">ULIM</div>
+            </div>
+          </div>
 
- <div class="card wide"><h2>Модули <button class="small" onclick="loadModules()">обновить</button></h2>
-   <div id="msg"></div>
-   <table id="modules"></table>
- </div>
+          <div class="panel wide">
+            <div class="panel-head"><h2>Интерфейсы</h2><span class="hint" id="ifaces-hint"></span></div>
+            <div class="table-wrap">
+              <table class="table-cards">
+                <thead><tr><th scope="col">Интерфейс</th><th scope="col">Состояние</th><th scope="col">Адреса</th></tr></thead>
+                <tbody id="ifaces">
+                  <tr class="skeleton"><td><div class="skel"></div></td><td><div class="skel"></div></td><td><div class="skel"></div></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
 
- <div class="card wide"><h2>План модуля</h2><pre id="plan">выберите «План» у модуля</pre></div>
+          <div class="panel">
+            <div class="panel-head"><h2>Заданная сеть</h2></div>
+            <div class="panel-body">
+              <div class="net-list" id="netlist"><span class="dim">загрузка…</span></div>
+              <div class="net-form">
+                <select class="field" id="iface" aria-label="Интерфейс"></select>
+                <input class="field mono" id="cidr" placeholder="192.168.100.1/24" size="18" aria-label="Адрес с маской">
+                <button class="btn" type="button" onclick="setNet()">Задать</button>
+                <button class="btn" type="button" onclick="clearNet()">Сбросить</button>
+              </div>
+              <p class="net-path" id="net-path"></p>
+            </div>
+          </div>
 
- <div class="card"><h2>Проверка инфраструктуры <button class="small" onclick="checkHealth()">запустить</button></h2>
-   <pre id="health">не запускалась</pre></div>
+          <div class="panel wide">
+            <div class="panel-head"><h2>Топология</h2>
+              <div class="topo-controls">
+                <button class="icon-btn small" type="button" id="topo-zoom-out" aria-label="Отдалить">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 12h14"/></svg>
+                </button>
+                <span class="topo-zoom-level" id="topo-zoom-level">100%</span>
+                <button class="icon-btn small" type="button" id="topo-zoom-in" aria-label="Приблизить">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 12h14M12 5v14"/></svg>
+                </button>
+                <button class="btn small" type="button" id="topo-fit">Вписать</button>
+                <button class="icon-btn small" type="button" id="topo-refresh" aria-label="Обновить топологию">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 5v5h-5"/><path d="M20 10a8 8 0 1 1-2.34-5.66L20 5"/></svg>
+                </button>
+              </div>
+            </div>
+            <div class="topo-wrap" id="topo-wrap">
+              <svg id="topo-graph" role="img" aria-label="Граф топологии" width="100" height="40"></svg>
+            </div>
+            <div class="topo-legend">
+              <span><i></i>confirmed</span>
+              <span><i class="assumed"></i>assumed</span>
+              <span><i class="unknown"></i>unknown</span>
+              <span class="dim" id="topo-line">не загружена</span>
+            </div>
+            <ul class="conflict-list" id="topo-conflicts" style="padding: 0 16px 12px"></ul>
+          </div>
+        </div>
+      </section>
 
- <div class="card"><h2>Логи <button class="small" onclick="showLogs()">показать</button></h2>
-   <pre id="logs">нажмите «показать»</pre></div>
-</main>
+      <section class="view" id="view-modules" data-view="modules" hidden>
+        <div class="page-head">
+          <div><h1>Модули</h1><p>Состояние служб, установка и управление</p></div>
+        </div>
+        <div class="toolbar">
+          <label class="search">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
+            <input id="module-search" type="search" placeholder="Поиск: имя, служба…" autocomplete="off">
+          </label>
+          <div class="segmented" role="group" aria-label="Фильтр модулей">
+            <button type="button" data-filter="all" aria-pressed="true">Все</button>
+            <button type="button" data-filter="active" aria-pressed="false">Активные</button>
+            <button type="button" data-filter="inactive" aria-pressed="false">Неактивные</button>
+            <button type="button" data-filter="missing" aria-pressed="false">Не установлены</button>
+          </div>
+          <span class="spacer"></span>
+          <button class="btn" type="button" id="plan-all">Сводный план</button>
+        </div>
+        <div class="panel wide">
+          <div class="table-wrap">
+            <table class="table-cards">
+              <thead><tr><th scope="col">Модуль</th><th scope="col">Служба</th><th scope="col">Состояние</th><th scope="col">Установлен</th><th scope="col" class="num">Действия</th></tr></thead>
+              <tbody id="modules">
+                <tr class="skeleton"><td><div class="skel"></div></td><td><div class="skel"></div></td><td><div class="skel"></div></td><td><div class="skel"></div></td><td><div class="skel"></div></td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="empty" id="modules-empty" hidden>Ничего не найдено</p>
+        </div>
+      </section>
+
+      <section class="view" id="view-health" data-view="health" hidden>
+        <div class="page-head">
+          <div><h1>Проверка инфраструктуры</h1><p>Health-проверки установленных модулей</p></div>
+          <button class="btn" type="button" id="health-run" onclick="checkHealth()">Запустить проверку</button>
+        </div>
+        <div class="panel wide">
+          <div id="health" class="stack"><p class="empty">Проверка ещё не запускалась</p></div>
+        </div>
+      </section>
+
+      <section class="view" id="view-logs" data-view="logs" hidden>
+        <div class="page-head">
+          <div><h1>Логи</h1><p>Последний журнал ULIM</p></div>
+          <button class="btn" type="button" onclick="showLogs()">Показать</button>
+        </div>
+        <div class="panel wide">
+          <div class="log-head"><span class="dim" style="font-size:12.5px">Хвост журнала</span><span class="path" id="log-path"></span></div>
+          <pre id="logs">нажмите «Показать»</pre>
+        </div>
+      </section>
+
+      <section class="view" id="view-journal" data-view="journal" hidden>
+        <div class="page-head">
+          <div><h1>Журнал действий</h1><p>Что менялось из веб-панели: применение, службы, сеть</p></div>
+          <button class="btn" type="button" onclick="loadActions()">Обновить</button>
+        </div>
+        <div class="panel wide">
+          <div class="table-wrap">
+            <table class="table-cards">
+              <thead><tr><th scope="col">Время</th><th scope="col">Действие</th><th scope="col">Объект</th><th scope="col">Итог</th><th scope="col">Подробности</th></tr></thead>
+              <tbody id="actions"></tbody>
+            </table>
+          </div>
+          <p class="empty" id="actions-empty" hidden>Действий пока нет</p>
+        </div>
+        <p class="net-path" id="actions-path"></p>
+      </section>
+    </main>
+  </div>
+</div>
+
+<div class="scrim" id="plan-scrim"></div>
+<aside class="drawer" id="plan-drawer" role="dialog" aria-modal="true" aria-labelledby="plan-title" aria-hidden="true">
+  <header class="drawer-head">
+    <div><span class="eyebrow">План изменений</span><h2 id="plan-title">модуль</h2></div>
+    <button class="icon-btn" type="button" id="plan-close" aria-label="Закрыть план">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
+  </header>
+  <pre id="plan">выберите «План» у модуля</pre>
+  <div class="drawer-foot">
+    <button class="btn" type="button" id="plan-copy">Скопировать</button>
+    <button class="btn accent" type="button" id="plan-apply" disabled>Применить модуль</button>
+  </div>
+</aside>
+
+<div class="scrim" id="term-scrim"></div>
+<aside class="term-drawer" id="term-drawer" role="dialog" aria-modal="true" aria-labelledby="term-title" aria-hidden="true">
+  <header class="drawer-head">
+    <div><span class="eyebrow">Терминал</span><h2 id="term-title">shell</h2></div>
+    <div class="term-actions">
+      <button class="icon-btn" type="button" id="term-ctrl-c" title="Ctrl+C" aria-label="Прервать команду">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="6.5" y="6.5" width="11" height="11" rx="2"/></svg>
+      </button>
+      <button class="icon-btn" type="button" id="term-close" aria-label="Скрыть терминал">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+  </header>
+  <div class="term-tabs" id="term-tabs" role="tablist" aria-label="Сессии терминала"></div>
+  <pre class="term-output" id="term-output" aria-live="polite" aria-label="Вывод терминала"></pre>
+  <form class="term-form" id="term-form">
+    <span class="term-prompt" aria-hidden="true">$</span>
+    <input class="term-input" id="term-input" autocomplete="off" spellcheck="false" placeholder="команда…" aria-label="Команда">
+  </form>
+</aside>
+
+<div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
+
 <script>
+"use strict";
 const $ = id => document.getElementById(id);
-function msg(text) { $('msg').textContent = text || ''; }
 
-async function api(path, options) {
+const state = { status: null, modules: [], filter: "all", query: "", section: "overview" };
+
+function esc(value) {
+  return String(value == null ? "" : value)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
+function toast(text, kind) {
+  const box = document.createElement("div");
+  box.className = "toast " + (kind || "");
+  box.textContent = text;
+  $("toasts").appendChild(box);
+  setTimeout(() => { box.remove(); }, 6500);
+}
+
+async function api(path, options, timeoutMs) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 20000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs || 20000);
   let r;
   try {
     r = await fetch(path, Object.assign({signal: controller.signal}, options || {}));
   } catch (exc) {
-    return {error: exc.name === 'AbortError' ? 'таймаут запроса (20 с)' : 'нет связи с сервером'};
+    return {error: exc.name === "AbortError" ? "таймаут запроса (20 с)" : "нет связи с сервером"};
   } finally {
     clearTimeout(timer);
   }
   const data = await r.json().catch(() => ({}));
-  if (!r.ok && !data.error) data.error = 'ошибка ' + r.status;
+  if (!r.ok && !data.error) data.error = "ошибка " + r.status;
   return data;
 }
 
-function esc(value) {
-  return String(value == null ? '' : value)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+/* ---- тема ------------------------------------------------------- */
+function setTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  try { localStorage.setItem("ulim-theme", theme); } catch (e) {}
+  const dark = theme === "dark";
+  // у SVG нет HTML-свойства hidden — переключаем через стиль
+  document.querySelector(".ic-moon").style.display = dark ? "none" : "";
+  document.querySelector(".ic-sun").style.display = dark ? "" : "none";
+  $("theme-toggle").setAttribute("aria-label", dark ? "Включить светлую тему" : "Включить тёмную тему");
+}
+$("theme-toggle").addEventListener("click", () =>
+  setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark"));
+setTheme(document.documentElement.dataset.theme || "light");
+
+/* ---- навигация -------------------------------------------------- */
+const TITLES = {overview: "Обзор", modules: "Модули", health: "Проверка", logs: "Логи", journal: "Журнал"};
+function route() {
+  const name = (location.hash || "#overview").slice(1);
+  const section = TITLES[name] ? name : "overview";
+  state.section = section;
+  document.querySelectorAll(".view").forEach(view => { view.hidden = view.dataset.view !== section; });
+  document.querySelectorAll("[data-section]").forEach(link => {
+    if (link.dataset.section === section) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  });
+  $("section-title").textContent = TITLES[section];
+  window.scrollTo(0, 0);
+  if (section === "modules" && !state.modules.length) loadModules();
+  if (section === "overview") loadTopology();
+  if (section === "journal") loadActions();
+}
+window.addEventListener("hashchange", route);
+
+/* ---- статус ----------------------------------------------------- */
+function badge(stateName, installed) {
+  if (stateName === "active") return '<span class="badge ok"><span class="dot"></span>active</span>';
+  if (stateName === "inactive" || stateName === "not-configured")
+    return '<span class="badge dim"><span class="dot"></span>' + esc(stateName) + "</span>";
+  if (!stateName) return '<span class="badge dim"><span class="dot"></span>unknown</span>';
+  return '<span class="badge bad"><span class="dot"></span>' + esc(stateName) + "</span>";
 }
 
-async function load() {
-  const d = await api('/api/status');
-  if (d.error) { $('host').textContent = d.error; return; }
-  $('host').textContent = d.host + ' · ' + d.os + ' · шлюз: ' + (d.gateways[0] || 'нет') + ' · конфликтов: ' + d.conflicts;
-  const t = $('ifaces');
-  t.innerHTML = '<tr><th>интерфейс</th><th>состояние</th><th>адреса</th></tr>' +
-    d.interfaces.map(i => '<tr><td>' + esc(i.name) + '</td><td class="' + (i.state === 'UP' ? 'ok' : 'dim') +
-      '">' + esc(i.state) + '</td><td>' + esc(i.addresses.join(', ') || '-') + '</td></tr>').join('');
-  const sel = $('iface');
+function renderStatus(d) {
+  $("host").textContent = d.host || "узел";
+  $("host-os").textContent = d.os || "";
+  $("side-host").textContent = d.host || "узел";
+  $("side-state").className = "dot ok";
+  $("version").textContent = "ULIM " + (d.version || "");
+  $("m-version").textContent = "ULIM " + (d.version || "");
+  document.title = "ULIM · " + (d.host || "панель");
+  $("chip-gw").textContent = d.gateways && d.gateways[0] ? d.gateways[0] : "нет";
+  const conflicts = Number(d.conflicts || 0);
+  $("chip-conflicts-v").textContent = conflicts;
+  $("chip-conflicts").classList.toggle("is-warn", conflicts > 0);
+
+  const rows = d.interfaces || [];
+  $("ifaces").innerHTML = rows.length ? rows.map(i => {
+    const up = i.state === "UP";
+    const addr = (i.addresses || []).map(a => '<span class="addr">' + esc(a) + "</span>").join("") || '<span class="dim">—</span>';
+    return "<tr><td data-label=\"Интерфейс\"><b>" + esc(i.name) + "</b></td><td data-label=\"Состояние\">" +
+      '<span class="badge ' + (up ? "ok" : "dim") + '"><span class="dot"></span>' + esc(i.state || "unknown") + "</span></td><td data-label=\"Адреса\">" + addr + "</td></tr>";
+  }).join("") : '<tr><td colspan="3" class="empty">интерфейсы не обнаружены</td></tr>';
+  $("ifaces-hint").textContent = rows.length + " шт.";
+
+  const sel = $("iface");
   const current = sel.value;
-  sel.innerHTML = d.interfaces.map(i => '<option value="' + esc(i.name) + '">' + esc(i.name) + '</option>').join('');
+  sel.innerHTML = rows.map(i => '<option value="' + esc(i.name) + '">' + esc(i.name) + "</option>").join("");
   if (current) sel.value = current;
-  loadModules(d.modules);
+
+  state.modules = d.modules || [];
+  renderModules();
 }
 
-function loadModules(modules) {
-  if (!modules) { api('/api/status').then(d => loadModules(d.modules)); return; }
-  const m = $('modules');
-  m.innerHTML = '<tr><th>модуль</th><th>служба</th><th>состояние</th><th>установлен</th><th>действия</th></tr>' +
-    modules.map(x => {
-      const cls = x.state === 'active' ? 'ok' : (x.state === 'inactive' || x.state === 'not-configured' ? 'dim' : 'bad');
-      const id = esc(x.id);
-      const svc = x.service
-        ? '<button class="small" data-action="svc" data-svc="start" data-id="' + id + '">старт</button> ' +
-          '<button class="small" data-action="svc" data-svc="stop" data-id="' + id + '">стоп</button> ' +
-          '<button class="small" data-action="svc" data-svc="restart" data-id="' + id + '">рестарт</button>'
-        : '-';
-      return '<tr><td>' + id + '</td><td>' + esc(x.service || '-') + '</td><td class="' + cls + '">' + esc(x.state) +
-        '</td><td>' + (x.installed ? 'да' : 'нет') + '</td><td>' +
-        '<button class="small" data-action="plan" data-id="' + id + '">План</button> ' +
-        '<button class="small" data-action="apply" data-id="' + id + '">Применить</button> ' + svc + '</td></tr>';
-    }).join('');
+async function load(showSpin) {
+  const btn = $("refresh");
+  if (showSpin) btn.querySelector("svg").classList.add("spin");
+  const d = await api("/api/status");
+  if (showSpin) btn.querySelector("svg").classList.remove("spin");
+  if (d.error) {
+    $("host").textContent = "нет данных";
+    $("host-os").textContent = d.error;
+    $("side-state").className = "dot bad";
+    $("side-host").textContent = "сервер недоступен";
+    return;
+  }
+  state.status = d;
+  renderStatus(d);
 }
 
-$('modules').addEventListener('click', ev => {
-  const btn = ev.target.closest('button[data-action]');
+function loadModules() { load(); }
+
+/* ---- таблица модулей -------------------------------------------- */
+function renderModules() {
+  const query = state.query.trim().toLowerCase();
+  const rows = state.modules.filter(m => {
+    if (state.filter === "active" && m.state !== "active") return false;
+    if (state.filter === "inactive" && !(m.state === "inactive" || m.state === "not-configured")) return false;
+    if (state.filter === "missing" && m.installed) return false;
+    if (!query) return true;
+    return (m.id + " " + (m.title || "") + " " + (m.service || "")).toLowerCase().includes(query);
+  });
+  $("modules-empty").hidden = rows.length > 0;
+  $("modules").innerHTML = rows.map(x => {
+    const id = esc(x.id);
+    const svc = x.service ? [
+      '<button class="icon-btn small" type="button" data-action="svc" data-svc="start" data-id="' + id + '" title="Запустить службу" aria-label="Запустить ' + esc(x.service) + '">' +
+        '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13l11-6.5z"/></svg></button>',
+      '<button class="icon-btn small danger" type="button" data-action="svc" data-svc="stop" data-id="' + id + '" title="Остановить службу" aria-label="Остановить ' + esc(x.service) + '">' +
+        '<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg></button>',
+      '<button class="icon-btn small" type="button" data-action="svc" data-svc="restart" data-id="' + id + '" title="Перезапустить службу" aria-label="Перезапустить ' + esc(x.service) + '">' +
+        '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 5v5h-5"/><path d="M20 10a8 8 0 1 1-2.34-5.66L20 5"/></svg></button>'
+    ].join("") : '<span class="dim">—</span>';
+    return "<tr>" +
+      '<td class="mod-cell" data-label="Модуль"><div class="mod-name">' + id + '</div><div class="mod-title">' + esc(x.title || "") + "</div></td>" +
+      '<td class="svc" data-label="Служба">' + esc(x.service || "—") + "</td>" +
+      '<td data-label="Состояние">' + badge(x.state, x.installed) + "</td>" +
+      '<td data-label="Установлен"><span class="badge ' + (x.installed ? "ok" : "dim") + '">' + (x.installed ? "да" : "нет") + "</span></td>" +
+      '<td class="actions-cell" data-label="Действия"><div class="actions">' +
+        '<button class="btn small accent" type="button" data-action="plan" data-id="' + id + '">План</button>' +
+        svc +
+      "</div></td></tr>";
+  }).join("");
+}
+
+$("modules").addEventListener("click", ev => {
+  const btn = ev.target.closest("button[data-action]");
   if (!btn) return;
-  const id = btn.dataset.id || '';
+  const id = btn.dataset.id || "";
   const action = btn.dataset.action;
-  if (action === 'plan') plan(id);
-  else if (action === 'apply') apply(id);
-  else if (action === 'svc') svc(id, btn.dataset.svc);
+  if (action === "plan") plan(id);
+  else if (action === "apply") plan(id);   // применение — только через просмотр плана
+  else if (action === "svc") svc(id, btn.dataset.svc);
 });
 
+$("module-search").addEventListener("input", ev => { state.query = ev.target.value; renderModules(); });
+document.querySelectorAll(".segmented button").forEach(btn => {
+  btn.addEventListener("click", () => {
+    state.filter = btn.dataset.filter;
+    document.querySelectorAll(".segmented button").forEach(b => b.setAttribute("aria-pressed", String(b === btn)));
+    renderModules();
+  });
+});
+$("module-search").addEventListener("input", ev => { state.query = ev.target.value; renderModules(); });
+/* ---- заданная сеть ---------------------------------------------- */
 async function setNet() {
-  const d = await api('/api/network', {method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({iface: $('iface').value, cidr: $('cidr').value})});
-  msg(d.error || (d.ok ? 'сеть сохранена' : 'не сохранено'));
+  const d = await api("/api/network", {method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({iface: $("iface").value, cidr: $("cidr").value})});
+  if (d.error) toast(d.error, "err");
+  else if (d.ok) { toast("Сеть сохранена: " + $("iface").value + " = " + $("cidr").value, "ok"); $("cidr").value = ""; }
+  else toast("Не сохранено", "warn");
   loadNet(); load();
 }
 async function clearNet() {
-  const d = await api('/api/network', {method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({iface: $('iface').value, cidr: ''})});
-  msg(d.error || 'сброшено'); loadNet(); load();
+  const iface = $("iface").value;
+  if (!iface) return toast("Выберите интерфейс", "warn");
+  const d = await api("/api/network", {method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({iface, cidr: ""})});
+  toast(d.error || ("Сброшено: " + iface), d.error ? "err" : "ok");
+  loadNet(); load();
 }
 async function loadNet() {
-  const d = await api('/api/network');
-  $('netlist').textContent = d.error ? d.error : (Object.keys(d.overrides).length
-    ? Object.entries(d.overrides).map(([k, v]) => k + ' = ' + v).join(', ')
-    : 'заданная сеть не настроена (' + d.path + ')');
+  const d = await api("/api/network");
+  if (d.error) { $("netlist").innerHTML = '<span class="dim">' + esc(d.error) + "</span>"; return; }
+  const entries = Object.entries(d.overrides || {});
+  $("netlist").innerHTML = entries.length
+    ? entries.map(([k, v]) => '<span class="net-chip"><b>' + esc(k) + "</b> " + esc(v) + "</span>").join("")
+    : '<span class="dim">переопределений нет</span>';
+  $("net-path").textContent = d.path || "";
+}
+
+/* ---- топология -------------------------------------------------- */
+const TOPO_ORDER = ["interface", "address", "subnet", "gateway", "route", "dns",
+  "vlan", "bridge", "vpn", "service", "listener", "component"];
+const KIND_COLORS = {
+  interface: "#5b8def", address: "#7aa7ff", subnet: "#3ec9b8", gateway: "#e8b23a",
+  route: "#b58cff", dns: "#f27fa5", service: "#5fcf8a", listener: "#8fd3ff",
+  vlan: "#c9a2ff", bridge: "#7fd1c1", vpn: "#ff9f6b", component: "#aab4c0",
+};
+const kindColor = kind => KIND_COLORS[kind] || "#98a1ab";
+
+function renderTopoGraph(nodes) {
+  const byKind = new Map();
+  for (const node of nodes) {
+    if (!byKind.has(node.kind)) byKind.set(node.kind, []);
+    byKind.get(node.kind).push(node);
+  }
+  const kinds = [...byKind.keys()].sort((a, b) =>
+    ((TOPO_ORDER.indexOf(a) + 1) || 99) - ((TOPO_ORDER.indexOf(b) + 1) || 99) || a.localeCompare(b));
+  const colW = 176, rowH = 26, padX = 12, padY = 34, nodeW = 154, nodeH = 18;
+  const info = new Map(nodes.map(n => [n.id, n]));
+  const pos = new Map();
+  let maxRows = 0;
+  kinds.forEach((kind, ci) => {
+    const list = byKind.get(kind);
+    maxRows = Math.max(maxRows, list.length);
+    list.forEach((node, ri) => pos.set(node.id, {x: padX + ci * colW, y: padY + ri * rowH, col: ci}));
+  });
+
+  // уникальные пары: по проводу на связь
+  const pairs = new Map();
+  for (const node of nodes) {
+    for (const other of node.edges || []) {
+      if (!pos.has(other) || other === node.id) continue;
+      const key = node.id < other ? node.id + "|" + other : other + "|" + node.id;
+      if (!pairs.has(key)) pairs.set(key, [node.id, other]);
+    }
+  }
+
+  // у каждого узла свой порядок проводов по вертикали
+  const perNode = new Map();
+  for (const [a, b] of pairs.values()) {
+    if (!perNode.has(a)) perNode.set(a, []);
+    if (!perNode.has(b)) perNode.set(b, []);
+    perNode.get(a).push(b);
+    perNode.get(b).push(a);
+  }
+  const anchorIndex = new Map();
+  for (const [id, list] of perNode) {
+    list.sort((a, b) => pos.get(a).y - pos.get(b).y);
+    list.forEach((other, i) => anchorIndex.set(id + "|" + other, i));
+  }
+  function anchor(id, other) {
+    const p = pos.get(id), q = pos.get(other);
+    const list = perNode.get(id) || [];
+    const i = anchorIndex.get(id + "|" + other) || 0;
+    const y = p.y + nodeH * (i + 1) / (list.length + 1);
+    return {x: q.x >= p.x ? p.x + nodeW : p.x, y};
+  }
+
+  let defs = "", wires = "";
+  let e = 0;
+  for (const [a, b] of pairs.values()) {
+    const pa = pos.get(a), pb = pos.get(b);
+    const A = anchor(a, b), B = anchor(b, a);
+    const ca = kindColor((info.get(a) || {}).kind);
+    const cb = kindColor((info.get(b) || {}).kind);
+    const cols = Math.abs(pa.col - pb.col);
+    const opacity = cols <= 1 ? .85 : cols === 2 ? .55 : .3;
+    const width = cols <= 1 ? 1.2 : 1;
+    const sag = Math.min(30, 8 + Math.abs(B.x - A.x) * 0.035);
+    const midY = (A.y + B.y) / 2 + sag;
+    const c1x = A.x + (B.x - A.x) * 0.33;
+    const c2x = A.x + (B.x - A.x) * 0.67;
+    defs += `<linearGradient id="tg${e}" gradientUnits="userSpaceOnUse" x1="${A.x}" y1="${A.y}" x2="${B.x}" y2="${B.y}">` +
+      `<stop offset="0" stop-color="${ca}"/><stop offset="1" stop-color="${cb}"/></linearGradient>`;
+    wires += `<path class="topo-edge" data-a="${esc(a)}" data-b="${esc(b)}" ` +
+      `d="M${A.x} ${A.y} C${c1x} ${midY}, ${c2x} ${midY}, ${B.x} ${B.y}" ` +
+      `stroke="url(#tg${e})" stroke-width="${width}" stroke-opacity="${opacity}" stroke-linecap="round"/>`;
+    e += 1;
+  }
+
+  let body = "";
+  kinds.forEach((kind, ci) => {
+    const x = padX + ci * colW;
+    body += `<text class="topo-kind" x="${x}" y="16" fill="${kindColor(kind)}">${esc(kind)}</text>`;
+    byKind.get(kind).forEach(node => {
+      const p = pos.get(node.id);
+      const label = node.label.length > 21 ? node.label.slice(0, 20) + "…" : node.label;
+      body += `<g class="topo-node ${esc(node.confidence)}" data-node="${esc(node.id)}">` +
+        `<title>${esc(node.label)}</title>` +
+        `<rect x="${p.x}" y="${p.y}" width="${nodeW}" height="${nodeH}" rx="4"/>` +
+        `<circle cx="${p.x + 7}" cy="${p.y + nodeH / 2}" r="2.4" fill="${kindColor(node.kind)}"/>` +
+        `<text x="${p.x + 13}" y="${p.y + 12.5}">${esc(label)}</text></g>`;
+    });
+  });
+  const svg = $("topo-graph");
+  svg.dataset.w = padX * 2 + kinds.length * colW - (colW - nodeW);
+  svg.dataset.h = padY + maxRows * rowH + 8;
+  svg.innerHTML = `<g id="topo-viewport"><defs>${defs}</defs>` + wires + body + "</g>";
+  if (!svg.dataset.init) {
+    if (topoFit()) svg.dataset.init = "1";
+  } else {
+    topoApply();
+  }
+  svg.querySelectorAll(".topo-node").forEach(group => {
+    group.addEventListener("mouseenter", () => {
+      const id = group.dataset.node;
+      svg.querySelectorAll(".topo-edge").forEach(path => {
+        const hot = path.dataset.a === id || path.dataset.b === id;
+        path.classList.toggle("hot", hot);
+        path.classList.toggle("cold", !hot);
+      });
+    });
+    group.addEventListener("mouseleave", () => {
+      svg.querySelectorAll(".topo-edge").forEach(path => path.classList.remove("hot", "cold"));
+    });
+  });
+}
+async function loadTopology() {
+  const d = await api("/api/topology");
+  if (d.error) { $("topo-line").textContent = d.error; return; }
+  const conflicts = d.conflicts || [];
+  const nodes = d.node_list || [];
+  const links = nodes.reduce((sum, node) => sum + (node.edges || []).length, 0);
+  $("topo-line").textContent = nodes.length + " объектов · " + links + " связей · конфликтов: " + conflicts.length;
+  renderTopoGraph(nodes);
+  $("topo-conflicts").innerHTML = conflicts.map(c =>
+    '<li><span class="sev">' + esc(c.severity) + "</span><span>" + esc(c.message) + "</span></li>").join("");
+}
+
+/* ---- зум и перетаскивание графа ---------------------------------- */
+const topoView = {k: 1, x: 0, y: 0};
+function topoApply() {
+  const viewport = document.getElementById("topo-viewport");
+  if (!viewport) return;
+  viewport.setAttribute("transform",
+    "translate(" + topoView.x + " " + topoView.y + ") scale(" + topoView.k + ")");
+  $("topo-zoom-level").textContent = Math.round(topoView.k * 100) + "%";
+}
+function topoZoom(factor, cx, cy) {
+  const k = Math.min(4, Math.max(0.15, topoView.k * factor));
+  if (k === topoView.k) return;
+  const px = (cx - topoView.x) / topoView.k;
+  const py = (cy - topoView.y) / topoView.k;
+  topoView.k = k;
+  topoView.x = cx - k * px;
+  topoView.y = cy - k * py;
+  topoApply();
+}
+function topoFit() {
+  const wrap = $("topo-wrap"), svg = $("topo-graph");
+  const cw = wrap.clientWidth, ch = wrap.clientHeight;
+  const w = Number(svg.dataset.w) || 0, h = Number(svg.dataset.h) || 0;
+  if (!cw || !ch || !w || !h) return false;  // раздел скрыт: впишем при показе
+  // вписываем по ширине: так подписи читаемее, а по высоте график двигается
+  const k = Math.min(1.5, Math.max(0.15, (cw / w) * 0.97));
+  topoView.k = k;
+  topoView.x = (cw - w * k) / 2;
+  topoView.y = 8;
+  topoApply();
+  return true;
+}
+$("topo-zoom-in").addEventListener("click", () => {
+  const wrap = $("topo-wrap");
+  topoZoom(1.25, wrap.clientWidth / 2, wrap.clientHeight / 2);
+});
+$("topo-zoom-out").addEventListener("click", () => {
+  const wrap = $("topo-wrap");
+  topoZoom(1 / 1.25, wrap.clientWidth / 2, wrap.clientHeight / 2);
+});
+$("topo-fit").addEventListener("click", topoFit);
+$("topo-wrap").addEventListener("wheel", ev => {
+  ev.preventDefault();
+  const rect = ev.currentTarget.getBoundingClientRect();
+  topoZoom(ev.deltaY < 0 ? 1.15 : 1 / 1.15, ev.clientX - rect.left, ev.clientY - rect.top);
+}, {passive: false});
+$("topo-wrap").addEventListener("dblclick", ev => {
+  const rect = ev.currentTarget.getBoundingClientRect();
+  topoZoom(1.4, ev.clientX - rect.left, ev.clientY - rect.top);
+});
+let topoDrag = null;
+const topoWrap = $("topo-wrap");
+topoWrap.addEventListener("pointerdown", ev => {
+  if (ev.button !== 0) return;
+  topoDrag = {sx: ev.clientX, sy: ev.clientY, ox: topoView.x, oy: topoView.y};
+  topoWrap.setPointerCapture(ev.pointerId);
+  topoWrap.classList.add("grabbing");
+});
+topoWrap.addEventListener("pointermove", ev => {
+  if (!topoDrag) return;
+  topoView.x = topoDrag.ox + ev.clientX - topoDrag.sx;
+  topoView.y = topoDrag.oy + ev.clientY - topoDrag.sy;
+  topoApply();
+});
+const topoEndDrag = () => { topoDrag = null; topoWrap.classList.remove("grabbing"); };
+topoWrap.addEventListener("pointerup", topoEndDrag);
+topoWrap.addEventListener("pointercancel", topoEndDrag);
+$("topo-refresh").addEventListener("click", loadTopology);
+
+/* ---- план ------------------------------------------------------- */
+let planModule = null;
+function openPlan(id) {
+  planModule = id;
+  $("plan-apply").disabled = true;
+  $("plan-apply").title = "";
+  $("plan-title").textContent = id;
+  $("plan").textContent = "строю план " + id + "…";
+  $("plan-drawer").classList.add("open");
+  $("plan-drawer").setAttribute("aria-hidden", "false");
+  $("plan-scrim").classList.add("open");
+  $("plan-close").focus();
+}
+function closePlan() {
+  $("plan-drawer").classList.remove("open");
+  $("plan-drawer").setAttribute("aria-hidden", "true");
+  $("plan-scrim").classList.remove("open");
+}
+function formatPlans(plans) {
+  return (plans || []).map(p =>
+    "=== " + p.title + " (" + p.module + ") ===\n" +
+    (p.notes.length ? p.notes.map(n => "• " + n).join("\n") + "\n\n" : "") +
+    (p.warnings.length ? p.warnings.map(w => "! " + w).join("\n") + "\n\n" : "") +
+    (p.conflicts.length ? "КОНФЛИКТЫ:\n" + p.conflicts.map(c => "[" + c.severity + "] " + c.message).join("\n") + "\n\n" : "") +
+    "ФАЙЛЫ:\n" + (p.files.length ? p.files.map(f => f.path + "\n" + f.diff).join("\n") : "изменений нет") +
+    "\n\nКОМАНДЫ:\n" + (p.commands.length ? p.commands.join("\n") : "—") +
+    "\n\nСЛУЖБЫ: " + (p.services.join(", ") || "—")
+  ).join("\n\n");
 }
 async function plan(id) {
-  $('plan').textContent = 'строю план ' + id + '...';
-  const d = await api('/api/plan/' + encodeURIComponent(id));
-  if (d.error) { $('plan').textContent = d.error; return; }
-  $('plan').textContent = d.plans.map(p =>
-    '=== ' + p.title + ' ===\\n' +
-    p.notes.map(n => '• ' + n).join('\\n') +
-    (p.warnings.length ? '\\n\\n! ' + p.warnings.join('\\n! ') : '') +
-    (p.conflicts.length ? '\\n\\nКОНФЛИКТЫ:\\n' +
-      p.conflicts.map(c => '[' + c.severity + '] ' + c.message).join('\\n') : '') +
-    '\\n\\nФАЙЛЫ:\\n' + p.files.map(f => f.path + '\\n' + f.diff).join('\\n') +
-    '\\nКОМАНДЫ:\\n' + (p.commands.length ? p.commands.join('\\n') : '-') +
-    '\\nСЛУЖБЫ: ' + (p.services.join(', ') || '-')
-  ).join('\\n\\n');
+  openPlan(id);
+  const d = await api("/api/plan/" + encodeURIComponent(id));
+  if (d.error) { $("plan").textContent = d.error; return; }
+  $("plan").textContent = formatPlans(d.plans);
+  const allowed = !!(state.status && state.status.allow_apply);
+  $("plan-apply").disabled = !allowed;
+  $("plan-apply").title = allowed ? "" : "нужен запуск с --allow-apply";
 }
+async function planAll() {
+  openPlan("все модули");
+  $("plan").textContent = "строю сводный план по всем модулям… это может занять до минуты";
+  const d = await api("/api/plan-all", null, 120000);
+  if (d.error) { $("plan").textContent = d.error; return; }
+  $("plan").textContent = formatPlans(d.plans);
+  $("plan-apply").disabled = true;
+  $("plan-apply").title = "сводный план только для просмотра";
+}
+$("plan-all").addEventListener("click", planAll);
+$("plan-apply").addEventListener("click", () => {
+  if (!planModule) return;
+  const id = planModule;
+  closePlan();
+  apply(id);
+});
+$("plan-close").addEventListener("click", closePlan);
+$("plan-scrim").addEventListener("click", closePlan);
+document.addEventListener("keydown", ev => { if (ev.key === "Escape") closePlan(); });
+$("plan-copy").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText($("plan").textContent);
+    toast("План скопирован", "ok");
+  } catch (e) { toast("Браузер не дал доступ к буферу", "err"); }
+});
+
+/* ---- действия --------------------------------------------------- */
 async function apply(id) {
-  if (!confirm('Применить ' + id + '?')) return;
-  msg('применяю ' + id + '...');
-  const d = await api('/api/apply/' + encodeURIComponent(id),
-    {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
-  msg(d.error || ('итог: ' + (d.ok ? 'OK' : 'FAIL') + (d.rolled_back ? ' (откат)' : '') + ' ' + (d.messages || []).join('; ')));
+  toast("Применяю " + id + "…", "");
+  const d = await api("/api/apply/" + encodeURIComponent(id),
+    {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"});
+  if (d.error) toast(d.error, "err");
+  else toast("Итог " + id + ": " + (d.ok ? "OK" : "FAIL") + (d.rolled_back ? " (откат)" : "") +
+    (d.messages && d.messages.length ? " · " + d.messages.join("; ") : ""), d.ok ? "ok" : "err");
   load(); loadNet();
 }
 async function svc(id, action) {
-  const d = await api('/api/service/' + encodeURIComponent(id) + '/' + encodeURIComponent(action),
-    {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
-  msg(d.error || (action + ' ' + (d.unit || id) + ': ' + (d.ok ? 'OK' : 'FAIL') + ' ' + (d.detail || '')));
-  loadModules();
+  const d = await api("/api/service/" + encodeURIComponent(id) + "/" + encodeURIComponent(action),
+    {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"});
+  toast(d.error || (action + " " + (d.unit || id) + ": " + (d.ok ? "OK" : "FAIL") + (d.detail ? " · " + d.detail : "")),
+    d.error || !d.ok ? "err" : "ok");
+  load();
 }
+
+/* ---- проверка и логи -------------------------------------------- */
 async function checkHealth() {
-  $('health').textContent = 'проверяю...';
-  const d = await api('/api/health');
-  if (d.error) { $('health').textContent = d.error; return; }
-  $('health').textContent = d.modules.map(m => (m.ok ? 'OK   ' : 'FAIL ') + m.module +
-    (m.ok ? '' : '\\n     ' + m.checks.filter(c => c.ok === false).map(c => c.name + ': ' + c.detail).join('\\n     '))).join('\\n');
+  const box = $("health");
+  const btn = $("health-run");
+  btn.disabled = true;
+  box.innerHTML = '<p class="empty">проверяю… (на большом числе модулей занимает до минуты)</p>';
+  // health обходит все установленные модули — ему нужен отдельный таймаут
+  const d = await api("/api/health", null, 120000);
+  btn.disabled = false;
+  if (d.error) { box.innerHTML = '<p class="empty">' + esc(d.error) + "</p>"; return; }
+  const mods = d.modules || [];
+  box.innerHTML = mods.length ? mods.map(m =>
+    '<div class="check-row"><span class="badge ' + (m.ok ? "ok" : "bad") + '"><span class="dot"></span>' +
+      (m.ok ? "OK" : "FAIL") + "</span><span class=\"name\">" + esc(m.module) + "</span></div>" +
+    (m.ok ? "" : '<ul class="check-detail">' + (m.checks || []).filter(c => c.ok === false)
+      .map(c => "<li>" + esc(c.name) + ": " + esc(c.detail) + "</li>").join("") + "</ul>")
+  ).join("") : '<p class="empty">Нет установленных модулей для проверки</p>';
+  const failed = mods.filter(m => !m.ok).length;
+  toast("Проверка: " + (mods.length - failed) + " OK, " + failed + " FAIL", failed ? "warn" : "ok");
 }
 async function showLogs() {
-  const d = await api('/api/logs');
-  $('logs').textContent = d.error ? d.error : (d.file ? '# ' + d.file + '\\n' + d.lines.join('') : 'логов нет');
+  const d = await api("/api/logs");
+  $("log-path").textContent = d.file || "";
+  $("logs").textContent = d.error ? d.error : (d.file ? d.lines.join("") : "логов нет");
 }
-load(); loadNet(); setInterval(load, 15000);
+
+/* ---- терминал --------------------------------------------------- */
+const term = { sessions: [], active: -1, timer: null, history: [], hIndex: 0 };
+
+function activeSession() { return term.sessions[term.active] || null; }
+
+function renderTermTabs() {
+  const box = $("term-tabs");
+  const key = term.sessions.map(s => s.name + (s.dead ? "!" : "")).join(",") + "|" + term.active;
+  if (box.dataset.key === key) return;
+  box.dataset.key = key;
+  box.innerHTML = term.sessions.map((s, i) =>
+    '<button class="term-tab' + (i === term.active ? " active" : "") + (s.dead ? " dead" : "") +
+    '" type="button" role="tab" aria-selected="' + (i === term.active) + '" data-tab="' + i + '">' +
+    esc(s.name) + '<span class="x" data-close="' + i + '" role="button" title="Закрыть сессию">×</span></button>'
+  ).join("") +
+    (term.sessions.length < 2
+      ? '<button class="term-tab-add" type="button" id="term-tab-add" aria-label="Новая сессия">+</button>'
+      : "");
+  box.querySelectorAll("[data-tab]").forEach(btn => btn.addEventListener("click", ev => {
+    if (ev.target.dataset.close != null) return;
+    switchTerm(Number(btn.dataset.tab));
+  }));
+  box.querySelectorAll("[data-close]").forEach(btn => btn.addEventListener("click", ev => {
+    ev.stopPropagation();
+    closeTermSession(Number(btn.dataset.close));
+  }));
+  const add = $("term-tab-add");
+  if (add) add.addEventListener("click", () => termStart());
+}
+
+function termRender() {
+  const session = activeSession();
+  const out = $("term-output");
+  out.textContent = session ? session.text : "";
+  out.scrollTop = out.scrollHeight;
+  $("term-title").textContent = session ? session.title : "shell";
+  $("term-title").title = session ? session.cwd : "";
+}
+
+function switchTerm(index) {
+  if (!term.sessions[index]) return;
+  term.active = index;
+  renderTermTabs();
+  termRender();
+  $("term-input").focus();
+}
+
+function termOpen() {
+  const drawer = $("term-drawer");
+  if (drawer.classList.contains("open")) { $("term-input").focus(); return; }
+  if (state.status && state.status.allow_apply === false) {
+    toast("Терминал доступен только с --allow-apply", "warn");
+    return;
+  }
+  drawer.classList.add("open");
+  drawer.setAttribute("aria-hidden", "false");
+  $("term-scrim").classList.add("open");
+  if (!term.sessions.length) {
+    termStart();
+  } else {
+    termPoll();
+    term.timer = setInterval(termPoll, 400);
+    $("term-input").focus();
+  }
+}
+function termHide() {
+  $("term-drawer").classList.remove("open");
+  $("term-drawer").setAttribute("aria-hidden", "true");
+  $("term-scrim").classList.remove("open");
+  clearInterval(term.timer); term.timer = null;
+}
+function termClean(text) {
+  // CSI-последовательности, backspace-пары и прочие управляющие символы
+  return text
+    .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "")
+    .replace(/.\x08/g, "")
+    .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "");
+}
+async function termStart() {
+  if (term.sessions.length >= 2) { toast("Открыто максимум 2 сессии", "warn"); return; }
+  const d = await api("/api/terminal/start", {method: "POST",
+    headers: {"Content-Type": "application/json"}, body: "{}"});
+  if (d.error) { toast(d.error, "err"); return; }
+  const parts = String(d.cwd || "").split("/").filter(Boolean);
+  term.sessions.push({
+    id: d.id, since: 0, text: "", dead: false,
+    name: "shell " + (term.sessions.length + 1),
+    title: "shell · " + (parts.pop() || d.cwd || ""), cwd: d.cwd || "",
+  });
+  term.active = term.sessions.length - 1;
+  renderTermTabs();
+  termRender();
+  if (!term.timer) term.timer = setInterval(termPoll, 400);
+  termPoll();
+  $("term-input").focus();
+}
+async function closeTermSession(index) {
+  const session = term.sessions[index];
+  if (!session) return;
+  await api("/api/terminal/close", {method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({id: session.id})});
+  term.sessions.splice(index, 1);
+  if (!term.sessions.length) {
+    term.active = -1;
+    clearInterval(term.timer); term.timer = null;
+  } else if (term.active >= term.sessions.length) {
+    term.active = term.sessions.length - 1;
+  }
+  renderTermTabs();
+  termRender();
+}
+async function termPoll() {
+  for (const session of term.sessions) {
+    if (session.dead) continue;
+    const d = await api("/api/terminal/output?id=" + encodeURIComponent(session.id) + "&since=" + session.since);
+    if (d.error) { session.text += d.error + "\n"; session.dead = true; continue; }
+    session.since = d.next;
+    if (d.dropped) session.text += "… (старый вывод отброшен)\n";
+    if (d.data) session.text += termClean(d.data);
+    if (!d.alive) { session.dead = true; session.text += "\n[сессия завершена]\n"; }
+    if (term.sessions[term.active] === session) termRender();
+  }
+  renderTermTabs();
+}
+async function termSend(data) {
+  const session = activeSession();
+  if (!session || session.dead) { toast("Терминал не запущен", "warn"); return; }
+  const d = await api("/api/terminal/input", {method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({id: session.id, data})});
+  if (d.error) toast(d.error, "err");
+}
+$("term-form").addEventListener("submit", ev => {
+  ev.preventDefault();
+  const value = $("term-input").value;
+  $("term-input").value = "";
+  if (value.trim()) { term.history.push(value); term.hIndex = term.history.length; }
+  termSend(value + "\n");
+});
+$("term-input").addEventListener("keydown", ev => {
+  if (ev.key === "ArrowUp") {
+    if (term.hIndex > 0) { term.hIndex -= 1; $("term-input").value = term.history[term.hIndex] || ""; }
+    ev.preventDefault();
+  } else if (ev.key === "ArrowDown") {
+    if (term.hIndex < term.history.length - 1) { term.hIndex += 1; $("term-input").value = term.history[term.hIndex] || ""; }
+    else { term.hIndex = term.history.length; $("term-input").value = ""; }
+    ev.preventDefault();
+  } else if (ev.key === "Escape") {
+    termHide();
+  }
+});
+$("term-ctrl-c").addEventListener("click", () => termSend("\x03"));
+$("term-close").addEventListener("click", termHide);
+$("term-scrim").addEventListener("click", termHide);
+$("terminal-toggle").addEventListener("click", termOpen);
+$("terminal-toggle-mobile").addEventListener("click", termOpen);
+
+/* ---- метрики ---------------------------------------------------- */
+function barClass(value) { return value >= 92 ? "bad" : value >= 80 ? "warn" : ""; }
+function gib(value) { return (value / 1073741824).toFixed(1) + " ГБ"; }
+function uptimeText(seconds) {
+  const days = Math.floor(seconds / 86400);
+  const hours = Math.floor((seconds % 86400) / 3600);
+  const mins = Math.floor((seconds % 3600) / 60);
+  return (days ? days + " д " : "") + (days || hours ? hours + " ч " : "") + mins + " мин";
+}
+async function loadMetrics() {
+  const d = await api("/api/metrics");
+  if (d.error) return;
+  if (d.cpu != null) {
+    $("m-cpu").textContent = d.cpu + "%";
+    $("m-cpu-bar").style.width = Math.min(100, d.cpu) + "%";
+    $("m-cpu-bar").className = barClass(d.cpu);
+  }
+  $("m-load").textContent = d.load && d.load.length
+    ? "load " + d.load.map(v => v.toFixed(2)).join(" · ") : "load —";
+  if (d.memory && d.memory.percent != null) {
+    $("m-mem").textContent = d.memory.percent + "%";
+    $("m-mem-bar").style.width = d.memory.percent + "%";
+    $("m-mem-bar").className = barClass(d.memory.percent);
+    $("m-mem-foot").textContent = gib((d.memory.total_kb - d.memory.available_kb) * 1024) +
+      " из " + gib(d.memory.total_kb * 1024);
+  }
+  if (d.disk && d.disk.percent != null) {
+    $("m-disk").textContent = d.disk.percent + "%";
+    $("m-disk-bar").style.width = d.disk.percent + "%";
+    $("m-disk-bar").className = barClass(d.disk.percent);
+    $("m-disk-foot").textContent = "свободно " + gib(d.disk.free);
+  }
+  if (d.uptime != null) $("m-uptime").textContent = uptimeText(d.uptime);
+}
+
+/* ---- журнал действий -------------------------------------------- */
+async function loadActions() {
+  const d = await api("/api/actions");
+  if (d.error) { toast(d.error, "err"); return; }
+  const entries = d.entries || [];
+  $("actions-empty").hidden = entries.length > 0;
+  $("actions-path").textContent = d.path || "";
+  $("actions").innerHTML = entries.map(e => {
+    const ok = e.ok
+      ? '<span class="badge ok"><span class="dot"></span>OK</span>'
+      : '<span class="badge bad"><span class="dot"></span>FAIL</span>';
+    return "<tr>" +
+      '<td data-label="Время" class="mono dim">' + esc((e.ts || "").replace("T", " ")) + "</td>" +
+      '<td data-label="Действие">' + esc(e.action || "") + "</td>" +
+      '<td data-label="Объект">' + esc(e.target || "") + "</td>" +
+      '<td data-label="Итог">' + ok + "</td>" +
+      '<td data-label="Подробности" class="dim">' + esc(e.detail || "") + "</td></tr>";
+  }).join("");
+}
+
+/* ---- клавиатура -------------------------------------------------- */
+let gPending = false, gTimer = null;
+document.addEventListener("keydown", ev => {
+  const tag = (ev.target.tagName || "").toLowerCase();
+  if (tag === "input" || tag === "textarea" || tag === "select" || ev.target.isContentEditable) return;
+  if (ev.key === "/") {
+    ev.preventDefault();
+    location.hash = "#modules";
+    route();
+    $("module-search").focus();
+    return;
+  }
+  if (ev.key === "?") {
+    toast("/ поиск · g o обзор · g m модули · g t терминал · g h проверка · g l логи · g j журнал", "");
+    return;
+  }
+  if (ev.key === "g") {
+    gPending = true;
+    clearTimeout(gTimer);
+    gTimer = setTimeout(() => { gPending = false; }, 1200);
+    return;
+  }
+  if (!gPending) return;
+  gPending = false;
+  const map = {o: "overview", m: "modules", h: "health", l: "logs", j: "journal"};
+  if (ev.key === "t") termOpen();
+  else if (map[ev.key]) location.hash = "#" + map[ev.key];
+});
+
+/* ---- запуск ----------------------------------------------------- */
+$("refresh").addEventListener("click", () => { load(true); loadNet(); loadTopology(); loadMetrics(); });
+route();
+load();
+loadNet();
+loadMetrics();
+setInterval(() => load(), 15000);
+setInterval(loadMetrics, 5000);
 </script>
 </body>
 </html>
@@ -264,10 +1528,24 @@ def load_password(explicit: str = "") -> str:
 
 def status_payload() -> dict:
     """Данные панели: узел, интерфейсы, модули (из реального обнаружения)."""
+    from core import __version__
     from core.context import load_context
 
     snapshot, topology, modules, _view = load_context()
+    module_rows = []
+    for module in modules.all():
+        state = module.status()
+        module_rows.append({
+            "id": module.id,
+            "title": module.title,
+            "service": module.service or "",
+            "state": state.service,
+            "installed": state.installed,
+            "version": state.version,
+            "config_state": state.config_state,
+        })
     return {
+        "version": __version__,
         "host": snapshot.system.hostname,
         "os": snapshot.system.label,
         "gateways": snapshot.gateways(),
@@ -280,15 +1558,7 @@ def status_payload() -> dict:
             }
             for iface in sorted(snapshot.interfaces.values(), key=lambda item: item.name)
         ],
-        "modules": [
-            {
-                "id": module.id,
-                "service": module.service or "",
-                "state": module.status().service,
-                "installed": module.status().installed,
-            }
-            for module in modules.all()
-        ],
+        "modules": module_rows,
     }
 
 
@@ -299,10 +1569,136 @@ def topology_payload() -> dict:
     _snapshot, topology, _modules, _view = load_context()
     return {
         "nodes": len(topology.nodes),
+        "node_list": [
+            {"id": n.id, "kind": n.kind, "label": n.label,
+             "confidence": n.confidence, "edges": list(n.edges)}
+            for n in topology.node_list()
+        ],
         "conflicts": [
             {"severity": getattr(c, "severity", "?"), "message": c.message}
             for c in topology.conflicts
         ],
+    }
+
+
+def _cpu_percent(interval: float = 0.15) -> float | None:
+    """Загрузка CPU из /proc/stat (два замера подряд)."""
+    def sample():
+        try:
+            fields = Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:]
+            values = [int(v) for v in fields]
+        except (OSError, ValueError, IndexError):
+            return None
+        idle = values[3] + (values[4] if len(values) > 4 else 0)
+        return sum(values), idle
+
+    first = sample()
+    if not first:
+        return None
+    time.sleep(interval)
+    second = sample()
+    if not second:
+        return None
+    total = second[0] - first[0]
+    idle = second[1] - first[1]
+    if total <= 0:
+        return None
+    return round(100 * (total - idle) / total, 1)
+
+
+def metrics_payload() -> dict:
+    """Метрики узла из /proc и statvfs, без внешних команд."""
+    payload: dict = {"cpu": _cpu_percent()}
+    try:
+        payload["load"] = [float(x) for x in Path("/proc/loadavg").read_text().split()[:3]]
+    except (OSError, ValueError):
+        payload["load"] = []
+    try:
+        meminfo = {}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            key, _, rest = line.partition(":")
+            meminfo[key] = int(rest.split()[0])
+        total = meminfo.get("MemTotal", 0)
+        available = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
+        payload["memory"] = {
+            "total_kb": total, "available_kb": available,
+            "percent": round(100 * (total - available) / total, 1) if total else None,
+        }
+    except (OSError, ValueError, IndexError):
+        payload["memory"] = {}
+    try:
+        stats = os.statvfs("/")
+        total = stats.f_blocks * stats.f_frsize
+        free = stats.f_bavail * stats.f_frsize
+        payload["disk"] = {
+            "total": total, "free": free,
+            "percent": round(100 * (total - free) / total, 1) if total else None,
+        }
+    except OSError:
+        payload["disk"] = {}
+    try:
+        payload["uptime"] = int(float(Path("/proc/uptime").read_text().split()[0]))
+    except (OSError, ValueError, IndexError):
+        payload["uptime"] = None
+    return payload
+
+
+# Журнал действий из веба: JSON Lines в XDG-каталоге состояния.
+ACTION_LOG = (Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local" / "state")))
+              / "ulim" / "web-actions.jsonl")
+ACTION_LOCK = threading.Lock()
+
+
+def log_action(action: str, target: str, ok: bool, detail: str = "") -> None:
+    """Записать действие из веба в журнал (без секретов и ввода терминала)."""
+    entry = {"ts": datetime.now().isoformat(timespec="seconds"), "action": action,
+             "target": target[:100], "ok": bool(ok), "detail": detail[:300]}
+    try:
+        with ACTION_LOCK:
+            ACTION_LOG.parent.mkdir(parents=True, exist_ok=True)
+            with ACTION_LOG.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError:
+        pass  # журнал вспомогательный: ошибка записи не ломает действие
+
+
+def actions_payload(limit: int = 50) -> dict:
+    """Последние действия из веба, новые сверху."""
+    entries = []
+    try:
+        with ACTION_LOCK:
+            lines = ACTION_LOG.read_text(encoding="utf-8", errors="replace").splitlines()
+        for line in lines[-max(1, min(limit, 200)):]:
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(item, dict):
+                entries.append(item)
+    except OSError:
+        pass
+    entries.reverse()
+    return {"path": str(ACTION_LOG), "entries": entries}
+
+
+def _plan_dict(changeset) -> dict:
+    """Один ChangeSet в JSON для панели (заметки, diff, команды, службы)."""
+    plan = changeset.plan
+    return {
+        "module": changeset.module_id,
+        "title": plan.title,
+        "notes": list(plan.notes),
+        "warnings": list(plan.warnings),
+        "conflicts": [
+            {"severity": getattr(c, "severity", "?"), "message": c.message}
+            for c in plan.conflicts
+        ],
+        "files": [
+            {"path": change.path, "diff": change.diff()[:6000]}
+            for change in changeset.files
+        ],
+        "commands": [command.description for command in changeset.commands],
+        "services": list(plan.service_actions),
     }
 
 
@@ -315,26 +1711,18 @@ def plan_payload(module_id: str) -> dict:
     if modules.get(module_id) is None:
         return {"error": f"модуль {module_id!r} не найден"}
     changesets = ConfigurationEngine(modules, view).build([module_id])
-    result = []
-    for cs in changesets:
-        plan = cs.plan
-        result.append({
-            "module": cs.module_id,
-            "title": plan.title,
-            "notes": list(plan.notes),
-            "warnings": list(plan.warnings),
-            "conflicts": [
-                {"severity": getattr(c, "severity", "?"), "message": c.message}
-                for c in plan.conflicts
-            ],
-            "files": [
-                {"path": change.path, "diff": change.diff()[:6000]}
-                for change in cs.files
-            ],
-            "commands": [command.description for command in cs.commands],
-            "services": list(plan.service_actions),
-        })
-    return {"plans": result}
+    return {"plans": [_plan_dict(cs) for cs in changesets]}
+
+
+def plan_all_payload() -> dict:
+    """Сводный план по всем модулям (только просмотр, ничего не меняет)."""
+    from core.configuration_engine import ConfigurationEngine
+    from core.context import load_context
+
+    _snapshot, _topology, modules, view = load_context()
+    ids = [module.id for module in modules.all()]
+    changesets = ConfigurationEngine(modules, view).build(ids)
+    return {"plans": [_plan_dict(cs) for cs in changesets]}
 
 
 def network_payload() -> dict:
@@ -362,6 +1750,7 @@ def network_set(iface: str, cidr: str) -> dict:
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
         save_overrides(path, overrides)
+    log_action("network", iface, True, cidr or "сброшено")
     return {"ok": True, "overrides": overrides}
 
 
@@ -423,8 +1812,9 @@ def service_action(module_id: str, action: str) -> dict:
             return {"ok": False, "error": "у модуля нет службы"}
         unit = module.service
         out = run(["systemctl", action, unit], timeout=120)
-    return {"ok": out.returncode == 0, "unit": unit,
-            "detail": (out.stdout + out.stderr).strip()[:300]}
+    detail = (out.stdout + out.stderr).strip()[:300]
+    log_action("service:" + action, module_id, out.returncode == 0, detail)
+    return {"ok": out.returncode == 0, "unit": unit, "detail": detail}
 
 
 def apply_module(module_id: str) -> dict:
@@ -446,8 +1836,158 @@ def apply_module(module_id: str) -> dict:
         changesets = ConfigurationEngine(modules, view).build([module_id])
         engine = DeploymentEngine(BackupManager(), ValidationEngine(), StateStore().load())
         result = engine.apply(changesets, confirm=lambda _text: True)
+    log_action("apply", module_id, result.ok,
+               ("откат; " if result.rolled_back else "") + "; ".join(result.messages)[:300])
     return {"ok": result.ok, "rolled_back": result.rolled_back,
             "messages": list(result.messages)}
+
+
+# --- терминал (только при --allow-apply) ------------------------------
+# Интерактивный shell в псевдотерминале. Вывод копится в кольцевом буфере,
+# читается по смещению в байтах (клиент опрашивает раз в ~0.4 с).
+TERMINAL_LOCK = threading.Lock()
+TERMINALS: dict[str, "TerminalSession"] = {}
+TERMINAL_MAX = 2
+TERMINAL_BUFFER = 256 * 1024
+TERMINAL_IDLE = 30 * 60  # секунд без обращений до закрытия
+TERMINAL_INPUT_MAX = 2048
+TERMINAL_SHELL = "/bin/bash"
+
+
+class TerminalSession:
+    """Shell в PTY: запись в master, накопление вывода в буфере."""
+
+    def __init__(self, cwd: str | None = None) -> None:
+        self.id = secrets.token_hex(8)
+        self.cwd = cwd or os.getcwd()
+        self.created = time.time()
+        self.used = self.created
+        self.lock = threading.Lock()
+        self.buffer = bytearray()
+        self.total = 0
+        self.eof = False
+        self.master, slave = pty.openpty()
+        env = dict(os.environ)
+        env.update({"TERM": "dumb", "PS1": "\\w $ ", "PROMPT_COMMAND": ""})
+        self.proc = subprocess.Popen(
+            [TERMINAL_SHELL, "--noprofile", "--norc", "--noediting", "-i"],
+            stdin=slave, stdout=slave, stderr=slave,
+            cwd=self.cwd, env=env, close_fds=True, start_new_session=True,
+        )
+        os.close(slave)
+        self.reader = threading.Thread(target=self._read_loop, daemon=True,
+                                       name=f"ulim-term-{self.id}")
+        self.reader.start()
+
+    def _read_loop(self) -> None:
+        while True:
+            try:
+                data = os.read(self.master, 65536)
+            except OSError:
+                break
+            if not data:
+                break
+            with self.lock:
+                self.buffer += data
+                self.total += len(data)
+                if len(self.buffer) > TERMINAL_BUFFER:
+                    del self.buffer[:len(self.buffer) - TERMINAL_BUFFER]
+        with self.lock:
+            self.eof = True
+
+    def write(self, data: str) -> None:
+        self.used = time.time()
+        try:
+            os.write(self.master, data.encode("utf-8"))
+        except OSError:
+            pass
+
+    def read(self, since: int) -> dict:
+        """Вывод с байтового смещения since; next — новое смещение."""
+        self.used = time.time()
+        with self.lock:
+            base = self.total - len(self.buffer)
+            start = max(base, max(0, since))
+            dropped = max(0, base - since)
+            chunk = bytes(self.buffer[start - base:])
+            return {
+                "data": chunk.decode("utf-8", "replace"),
+                "next": self.total,
+                "dropped": dropped,
+                "alive": not self.eof and self.proc.poll() is None,
+            }
+
+    def close(self) -> None:
+        try:
+            os.killpg(self.proc.pid, signal.SIGTERM)
+        except OSError:
+            try:
+                self.proc.terminate()
+            except OSError:
+                pass
+        try:
+            os.close(self.master)
+        except OSError:
+            pass
+
+
+def _terminals_prune() -> None:
+    """Закрыть завершённые и просроченные сессии (вызывается под TERMINAL_LOCK)."""
+    now = time.time()
+    for sid, term in list(TERMINALS.items()):
+        if term.eof or term.proc.poll() is not None or now - term.used > TERMINAL_IDLE:
+            term.close()
+            del TERMINALS[sid]
+
+
+def terminal_start() -> dict:
+    with TERMINAL_LOCK:
+        _terminals_prune()
+        if len(TERMINALS) >= TERMINAL_MAX:
+            return {"error": f"уже открыто сессий: {len(TERMINALS)}; закройте старую"}
+        term = TerminalSession()
+        TERMINALS[term.id] = term
+    return {"id": term.id, "cwd": term.cwd}
+
+
+def _terminal_get(sid: str) -> "TerminalSession | None":
+    with TERMINAL_LOCK:
+        return TERMINALS.get(sid)
+
+
+def terminal_input(sid: str, data: str) -> dict:
+    if len(data) > TERMINAL_INPUT_MAX:
+        return {"error": "слишком длинный ввод"}
+    term = _terminal_get(sid)
+    if term is None:
+        return {"error": "сессия не найдена"}
+    term.write(data)
+    return {"ok": True}
+
+
+def terminal_output(sid: str, since: int) -> dict:
+    term = _terminal_get(sid)
+    if term is None:
+        return {"error": "сессия не найдена"}
+    return term.read(since)
+
+
+def terminal_close(sid: str) -> dict:
+    with TERMINAL_LOCK:
+        term = TERMINALS.pop(sid, None)
+    if term is not None:
+        term.close()
+    return {"ok": True}
+
+
+def _terminals_shutdown() -> None:
+    with TERMINAL_LOCK:
+        for term in TERMINALS.values():
+            term.close()
+        TERMINALS.clear()
+
+
+atexit.register(_terminals_shutdown)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -505,6 +2045,18 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if ctype.startswith("text/html"):
+            # Вся панель — один самодостаточный документ: внешние ресурсы
+            # запрещены, запросы к API — только к этому же источнику.
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'none'; style-src 'unsafe-inline'; "
+                "script-src 'unsafe-inline'; connect-src 'self'; "
+                "img-src 'self' data:; base-uri 'none'; form-action 'none'; "
+                "frame-ancestors 'none'",
+            )
         self.end_headers()
         self.wfile.write(data)
 
@@ -525,7 +2077,7 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             return self._send(200, HTML, "text/html; charset=utf-8")
         if path == "/api/status":
-            return self._safe(status_payload)
+            return self._safe(lambda: {**status_payload(), "allow_apply": self.allow_apply})
         if path == "/api/topology":
             return self._safe(topology_payload)
         if path == "/api/network":
@@ -534,6 +2086,22 @@ class Handler(BaseHTTPRequestHandler):
             return self._safe(logs_payload)
         if path == "/api/health":
             return self._safe(health_payload)
+        if path == "/api/metrics":
+            return self._safe(metrics_payload)
+        if path == "/api/actions":
+            return self._safe(actions_payload)
+        if path == "/api/plan-all":
+            return self._safe(plan_all_payload)
+        if path == "/api/terminal/output":
+            if not self.allow_apply:
+                return self._json({"error": "терминал из веба запрещён: запустите с --allow-apply"}, 403)
+            query = parse_qs(urlparse(self.path).query)
+            sid = (query.get("id") or [""])[0]
+            try:
+                since = max(0, int((query.get("since") or ["0"])[0]))
+            except ValueError:
+                since = 0
+            return self._safe(lambda: terminal_output(sid, since))
         if path.startswith("/api/plan/"):
             module_id = unquote(path.rsplit("/", 1)[-1])
             return self._safe(lambda: plan_payload(module_id))
@@ -577,6 +2145,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "управление службами из веба запрещено: запустите с --allow-apply"}, 403)
             if not self._csrf_ok():
                 return self._csrf_error()
+        elif path.startswith("/api/terminal/"):
+            if not self.allow_apply:
+                return self._json({"error": "терминал из веба запрещён: запустите с --allow-apply"}, 403)
+            if not self._csrf_ok():
+                return self._csrf_error()
         body = {}
         if length:
             try:
@@ -605,6 +2178,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "формат: /api/service/<модуль>/<действие>"}, 400)
             module_id, action = unquote(parts[0]), unquote(parts[1])
             return self._safe(lambda: service_action(module_id, action), error_code=400)
+        if path == "/api/terminal/start":
+            return self._safe(terminal_start)
+        if path == "/api/terminal/input":
+            return self._safe(lambda: terminal_input(str(body.get("id") or ""),
+                                                     str(body.get("data") or "")))
+        if path == "/api/terminal/close":
+            return self._safe(lambda: terminal_close(str(body.get("id") or "")))
         return self._json({"error": "not found"}, 404)
 
 
@@ -623,15 +2203,40 @@ def start_background(host: str = "127.0.0.1", port: int = 9090, *,
     return server
 
 
+def make_tls_context(cert: str, key: str) -> ssl.SSLContext:
+    """SSL-контекст сервера из PEM-сертификата и ключа."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(cert, key)
+    return context
+
+
 def serve(host: str = "127.0.0.1", port: int = 9090, *,
-          allow_apply: bool = False, password: str = "") -> int:
+          allow_apply: bool = False, password: str = "",
+          tls_cert: str = "", tls_key: str = "") -> int:
     """Запустить веб-интерфейс. Возвращает код выхода."""
     Handler.password = load_password(password)
     Handler.allow_apply = allow_apply
     server = ThreadingHTTPServer((host, port), Handler)
-    print(f"ULIM web: http://{host}:{port}/  (пользователь {USER})")
+    scheme = "http"
+    if tls_cert or tls_key:
+        if not (tls_cert and tls_key):
+            print("нужны оба файла: --tls-cert и --tls-key")
+            server.server_close()
+            return 2
+        try:
+            server.socket = make_tls_context(tls_cert, tls_key).wrap_socket(
+                server.socket, server_side=True)
+        except (OSError, ssl.SSLError) as exc:
+            print(f"не удалось включить HTTPS: {exc}")
+            server.server_close()
+            return 2
+        scheme = "https"
+    print(f"ULIM web: {scheme}://{host}:{port}/  (пользователь {USER})")
     if host not in ("127.0.0.1", "localhost", "::1"):
         print("ВНИМАНИЕ: сервер доступен из сети; применяйте --allow-apply осознанно")
+        if scheme == "http":
+            print("ВНИМАНИЕ: пароль и данные идут открытым текстом; для сети используйте --tls-cert/--tls-key")
     if allow_apply:
         print("Применение модулей из веба разрешено (--allow-apply)")
     try:

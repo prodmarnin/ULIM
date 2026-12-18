@@ -5,6 +5,7 @@ import base64
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
 import threading
 import unittest
@@ -101,6 +102,48 @@ class WebServerTest(unittest.TestCase):
         code, _body = self._request("/api/apply/nginx", auth=AUTH, method="POST")
         self.assertEqual(code, 403)
 
+    def _post_json(self, path: str, payload: dict):
+        request = urllib.request.Request(
+            self.base + path, data=json.dumps(payload).encode(), method="POST")
+        request.add_header("Authorization", AUTH)
+        request.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(request, timeout=10) as resp:
+                return resp.status, json.loads(resp.read() or b"{}")
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read() or b"{}")
+
+    def _get_json(self, path: str):
+        code, body = self._request(path, auth=AUTH)
+        return code, json.loads(body or "{}")
+
+    def test_terminal_forbidden_without_flag(self):
+        code, _body = self._post_json("/api/terminal/start", {})
+        self.assertEqual(code, 403)
+        self.assertEqual(self._get_json("/api/terminal/output?id=x&since=0")[0], 403)
+
+    def test_terminal_session(self):
+        Handler.allow_apply = True
+        try:
+            code, data = self._post_json("/api/terminal/start", {})
+            self.assertEqual(code, 200)
+            sid = data["id"]
+            code, out = self._post_json("/api/terminal/input",
+                                        {"id": sid, "data": "echo ulim-term-ok\n"})
+            self.assertEqual((code, out.get("ok")), (200, True))
+            seen = ""
+            for _ in range(40):
+                time.sleep(0.15)
+                _code, out = self._get_json(f"/api/terminal/output?id={sid}&since=0")
+                seen = out.get("data", "")
+                if "ulim-term-ok" in seen:
+                    break
+            self.assertIn("ulim-term-ok", seen)
+            self.assertEqual(self._post_json("/api/terminal/close", {"id": sid})[0], 200)
+            self.assertEqual(self._get_json(f"/api/terminal/output?id={sid}&since=0")[0], 404)
+        finally:
+            Handler.allow_apply = False
+
 
 class BackgroundTest(unittest.TestCase):
     def test_start_background_serves(self):
@@ -127,6 +170,14 @@ class PasswordTest(unittest.TestCase):
 
     def test_explicit_wins(self):
         self.assertEqual(load_password("direct"), "direct")
+
+
+class TlsTest(unittest.TestCase):
+    def test_missing_cert_files(self):
+        from web.server import make_tls_context
+
+        with self.assertRaises(OSError):
+            make_tls_context("/nonexistent/cert.pem", "/nonexistent/key.pem")
 
 
 if __name__ == "__main__":

@@ -2,16 +2,33 @@
 
 Universal Linux Infrastructure Manager — система, которая исследует Linux-сервер,
 строит модель его сети, адаптирует конфигурации выбранных компонентов под эту
-модель, безопасно применяет изменения и проверяет результат. Есть TUI (curses)
-и командная строка.
+модель, безопасно применяет изменения и проверяет результат. Есть TUI (curses),
+веб-панель и командная строка.
 
 Главный принцип: **никаких предопределённых ролей**. ULIM не спрашивает
 «это сервер или шлюз» — он смотрит на фактические интерфейсы, адреса, маршруты,
 шлюзы, DNS, службы и порты, а затем предлагает настройки, объясняя их.
 
-Текущая версия — `0.4.2-stable-fix`. Репозиторий:
+Текущая версия — `0.5.0`. Репозиторий:
 https://github.com/prodmarnin/ULIM,
 релизы с архивами: https://github.com/prodmarnin/ULIM/releases
+
+## Скриншоты
+
+Веб-панель (`./bin/ulim web`):
+
+| Обзор, светлая тема | Обзор, тёмная тема |
+|---|---|
+| ![Обзор, светлая тема](docs/screenshots/overview-light.png) | ![Обзор, тёмная тема](docs/screenshots/overview-dark.png) |
+
+| Топология: зум и перетаскивание | Модули: поиск, фильтры, действия |
+|---|---|
+| ![Граф топологии](docs/screenshots/topology.png) | ![Модули](docs/screenshots/modules.png) |
+
+| План модуля перед применением | Встроенный терминал |
+|---|---|
+| ![План nginx](docs/screenshots/plan.png) | ![Терминал](docs/screenshots/terminal.png) |
+
 
 ## Задать сеть
 
@@ -60,11 +77,33 @@ sudo ./bin/ulim apply dnsmasq        # применение (спросит по
 sudo ./bin/ulim web --allow-apply        # разрешить применение модулей из веба
 ```
 
+Для доступа по сети включайте HTTPS (иначе пароль идёт открытым текстом):
+
+```sh
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj "/CN=ulim" \
+  -keyout ulim.key -out ulim.crt
+./bin/ulim web --listen 0.0.0.0 --tls-cert ulim.crt --tls-key ulim.key
+```
+
 Вход — Basic-аутентификация, пользователь `admin`, пароль по умолчанию в
 `~/.config/ulim/web.pass` (можно задать `--password` или переменной
 `ULIM_WEB_PASSWORD`). Применение модулей
 из веба доступно только с `--allow-apply` и от root. В TUI и текстовом
 интерфейсе есть пункт «Веб-версия»: поднимает панель и открывает браузер.
+
+С `--allow-apply` в панели появляется **терминал** (левая выдвижная панель,
+кнопка «Терминал» в навигации): интерактивный shell в PTY от имени
+пользователя, запустившего ULIM. Вывод копится в кольцевом буфере,
+клиент опрашивает его каждые 0.4 с; лимит 2 сессии, 30 минут простоя до
+автозакрытия. Сессии не переживают остановку сервера.
+
+В панели также: метрики узла (CPU/память/диск из `/proc`), граф топологии,
+модули с поиском и фильтрами, сводный план всех модулей, проверка,
+логи и журнал действий из веба. Горячие клавиши: `/` — поиск,
+`g o/g m/g t/g h/g l/g j` — разделы, `?` — подсказка.
+
+Панель как служба: `systemd/ulim-web.service` (`sudo systemctl enable --now
+ulim-web`) слушает только localhost; вход `admin` и пароль из `web.pass`.
 
 ## Пакеты и локальные файлы
 
@@ -274,7 +313,7 @@ python3 -m unittest discover -s tests -t .
 конфликты, выбор DHCP-диапазона, планы dnsmasq/wireguard/nginx/ufw, порядок
 зависимостей, бэкап/восстановление, транзакционный откат deployment, разбор
 DNS-пакетов, заданная сеть (`network_override`), веб-API (`ulim web`),
-совместимость с Python 3.8 и ALT Linux. Полный набор на Fedora: 219 тестов,
+совместимость с Python 3.8 и ALT Linux. Полный набор на Fedora: 261 тест,
 все проходят.
 
 ```sh
@@ -290,8 +329,10 @@ core/                        system, discovery, topology, engines, backup, logge
 modules/<id>/module.py       компоненты (dnsmasq, nginx, frr, wireguard, fail2ban, ufw, ...)
 ui/                          интерфейсы: curses TUI, текстовый (simple.py), вьюхи
 web/                         веб-интерфейс (stdlib http.server)
+assets/logo.svg              логотип ULIM (минималистичная собака)
 conf/                        примеры inventory/proxmox, network.json
 scripts/                     live-test.sh, test-matrix.sh
 tests/                       unittest
 docs/architecture.md         архитектура и модель данных
+docs/screenshots/            скриншоты веб-панели для README
 ```

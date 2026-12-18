@@ -1649,7 +1649,9 @@ async function loadGui() {
 }
 function drawGui() {
   const machines = guiState.machines;
-  const w = 230, h = 96, gap = 18, cols = 3;
+  const w = 230, h = 96, gap = 18;
+  const avail = ($("gui-wrap").clientWidth || 720) - gap;
+  const cols = Math.max(1, Math.min(3, Math.floor(avail / (w + gap))));
   const width = cols * (w + gap) + gap;
   const rows = Math.max(1, Math.ceil(machines.length / cols));
   const height = rows * (h + gap) + gap;
@@ -1749,9 +1751,19 @@ function renderGuiDetail(machine) {
     "</optgroup>").join("");
   box.innerHTML = `<div class="gui-form"><h2>${esc(machine.name)}</h2>
     <p class="sub">Локальный узел · ${esc(machine.detail || "")}</p>
-    <label>Настройка по КОД<select id="gui-task" class="field">${options}</select></label>
+    <label>Модуль КОД<select id="gui-exam-group" class="field">
+      ${EXAM_TASKS.map((group, gi) => `<option value="${gi}">${esc(group.g)}</option>`).join("")}
+    </select></label>
+    <label>Задание<select id="gui-task" class="field"></select></label>
     <div id="gui-task-panel"></div></div>`;
+  $("gui-exam-group").addEventListener("change", renderTaskSelects);
   $("gui-task").addEventListener("change", renderTaskPanel);
+  renderTaskSelects();
+}
+function renderTaskSelects() {
+  const groupIndex = Number($("gui-exam-group").value) || 0;
+  $("gui-task").innerHTML = EXAM_TASKS[groupIndex].items.map((item, ii) =>
+    `<option value="${groupIndex}:${ii}">${esc(item.t)}</option>`).join("");
   renderTaskPanel();
 }
 function currentTask() {

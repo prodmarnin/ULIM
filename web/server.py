@@ -425,6 +425,29 @@ pre {
   .table-cards .actions { justify-content: flex-start; }
 }
 
+/* ---- GUI-настройка ---------------------------------------------- */
+.gui-shell { display: grid; grid-template-columns: minmax(0, 1fr) 330px; gap: 14px; align-items: start; }
+.gui-wrap { overflow: auto; max-height: 600px; padding: 6px 0; }
+.gui-wrap svg { display: block; }
+.gui-node rect { fill: var(--surface); stroke: var(--line-strong); stroke-width: 1; cursor: pointer; transition: fill .13s, stroke .13s; }
+.gui-node:hover rect { fill: var(--accent-tint); stroke: var(--accent); }
+.gui-node.selected rect { fill: var(--accent-tint); stroke: var(--accent); stroke-width: 1.6; }
+.gui-node.host rect { stroke-width: 1.6; }
+.gui-node text { font: 10.5px var(--sans); fill: var(--ink); pointer-events: none; }
+.gui-node .sub { fill: var(--muted); font-size: 9.5px; }
+.gui-node .kind { fill: var(--faint); font: 9px var(--mono); }
+.gui-edge { stroke: var(--line-strong); fill: none; opacity: .65; }
+.gui-config { position: sticky; top: 58px; }
+.gui-form { display: grid; gap: 10px; padding: 14px 16px; }
+.gui-form h2 { margin: 0; font-size: 15px; font-weight: 620; }
+.gui-form .sub { margin: -5px 0 0; color: var(--muted); font-size: 12px; }
+.gui-form label { display: grid; gap: 5px; font-size: 12px; color: var(--muted); }
+.gui-form .kv { display: flex; justify-content: space-between; gap: 10px; font-size: 12.5px; color: var(--muted); align-items: center; }
+.gui-form .kv b { color: var(--ink); font-weight: 560; }
+.gui-form .row { margin-top: 2px; }
+.gui-form .row .btn { flex: 1; }
+@media (max-width: 1000px) { .gui-shell { grid-template-columns: 1fr; } .gui-config { position: static; } }
+
 /* ---- тосты ------------------------------------------------------ */
 .toasts { position: fixed; left: 18px; bottom: 18px; z-index: 60; display: grid; gap: 8px; max-width: min(420px, calc(100vw - 36px)); }
 .toast {
@@ -497,6 +520,10 @@ pre {
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4" cy="6" r="1.1" fill="currentColor"/><circle cx="4" cy="12" r="1.1" fill="currentColor"/><circle cx="4" cy="18" r="1.1" fill="currentColor"/></svg>
         Журнал
       </a>
+      <a href="#gui" data-section="gui">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="7" height="6" rx="1.5"/><rect x="14" y="4" width="7" height="6" rx="1.5"/><rect x="8.5" y="14" width="7" height="6" rx="1.5"/><path d="M6.5 10v2h11v-2M12 12v2"/></svg>
+        GUI-настройка
+      </a>
       <button type="button" id="terminal-toggle">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7l4.5 5L5 17"/><path d="M12.5 17H19"/></svg>
         Терминал
@@ -544,6 +571,7 @@ pre {
         <a href="#health" data-section="health">Проверка</a>
         <a href="#logs" data-section="logs">Логи</a>
         <a href="#journal" data-section="journal">Журнал</a>
+        <a href="#gui" data-section="gui">GUI</a>
       </nav>
     </header>
 
@@ -704,6 +732,26 @@ pre {
         </div>
         <p class="net-path" id="actions-path"></p>
       </section>
+
+      <section class="view" id="view-gui" data-view="gui" hidden>
+        <div class="page-head">
+          <div><h1>GUI-настройка</h1><p>Схема узла: нажмите на машину, службу или интерфейс и выберите действие</p></div>
+          <button class="btn" type="button" id="gui-refresh">Обновить</button>
+        </div>
+        <div class="gui-shell">
+          <div class="panel">
+            <div class="panel-head"><h2>Схема</h2><span class="hint" id="gui-hint"></span></div>
+            <div class="gui-wrap" id="gui-wrap">
+              <svg id="gui-graph" role="img" aria-label="Схема узла и служб" width="100" height="40"></svg>
+            </div>
+          </div>
+          <aside class="panel gui-config" aria-live="polite">
+            <div class="panel-head"><h2>Конфигурация</h2></div>
+            <p class="empty" id="gui-empty">Выберите узел на схеме</p>
+            <div id="gui-detail" hidden></div>
+          </aside>
+        </div>
+      </section>
     </main>
   </div>
 </div>
@@ -797,7 +845,7 @@ $("theme-toggle").addEventListener("click", () =>
 setTheme(document.documentElement.dataset.theme || "light");
 
 /* ---- навигация -------------------------------------------------- */
-const TITLES = {overview: "Обзор", modules: "Модули", health: "Проверка", logs: "Логи", journal: "Журнал"};
+const TITLES = {overview: "Обзор", modules: "Модули", health: "Проверка", logs: "Логи", journal: "Журнал", gui: "GUI-настройка"};
 function route() {
   const name = (location.hash || "#overview").slice(1);
   const section = TITLES[name] ? name : "overview";
@@ -812,6 +860,7 @@ function route() {
   if (section === "modules" && !state.modules.length) loadModules();
   if (section === "overview") loadTopology();
   if (section === "journal") loadActions();
+  if (section === "gui") loadGui();
 }
 window.addEventListener("hashchange", route);
 
@@ -1583,6 +1632,146 @@ document.addEventListener("keydown", ev => {
   if (ev.key === "t") termOpen();
   else if (map[ev.key]) location.hash = "#" + map[ev.key];
 });
+
+/* ---- GUI-настройка ---------------------------------------------- */
+const guiState = {data: null, overrides: {}, nodes: new Map(), selected: null};
+function truncate(text, n) {
+  text = String(text || "");
+  return text.length > n ? text.slice(0, n - 1) + "…" : text;
+}
+async function loadGui() {
+  const [status, net] = await Promise.all([api("/api/status"), api("/api/network")]);
+  if (status.error) { $("gui-hint").textContent = status.error; return; }
+  guiState.data = status;
+  guiState.overrides = net.overrides || {};
+  drawGui();
+}
+function drawGui() {
+  const d = guiState.data;
+  const nodes = [{id: "host", kind: "host", label: d.host, sub: d.os, x: 300, y: 120, w: 200, h: 58}];
+  const ifaces = d.interfaces || [];
+  ifaces.forEach((iface, idx) => nodes.push({id: "if:" + iface.name, kind: "iface",
+    label: iface.name, sub: (iface.addresses || []).join(", ") || iface.state,
+    x: 20, y: 30 + idx * 54, w: 210, h: 38, data: iface}));
+  const mods = (d.modules || []).filter(m => m.installed);
+  mods.forEach((m, idx) => nodes.push({id: "mod:" + m.id, kind: "module",
+    label: m.id, sub: m.service || m.state,
+    x: 560 + Math.floor(idx / 14) * 220, y: 26 + (idx % 14) * 40, w: 200, h: 30, data: m}));
+  guiState.nodes = new Map(nodes.map(n => [n.id, n]));
+  const host = guiState.nodes.get("host");
+  let edges = "";
+  for (const n of nodes.slice(1)) {
+    const x1 = n.x < host.x ? n.x + n.w : host.x;
+    const x2 = n.x < host.x ? host.x : n.x;
+    const y1 = n.y + n.h / 2, y2 = host.y + host.h / 2, mx = (x1 + x2) / 2;
+    edges += `<path class="gui-edge" d="M${x1} ${y1} C${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}"/>`;
+  }
+  let body = "";
+  for (const n of nodes) {
+    const level = n.kind === "module"
+      ? (n.data.state === "active" ? "ok" : n.data.state === "inactive" || n.data.state === "not-configured" ? "dim" : "bad")
+      : n.kind === "iface" ? (n.data.state === "UP" ? "ok" : "dim") : "ok";
+    const color = level === "ok" ? "var(--ok-dot)" : level === "bad" ? "var(--bad-dot)" : "var(--faint)";
+    body += `<g class="gui-node ${n.kind}${guiState.selected === n.id ? " selected" : ""}" data-id="${esc(n.id)}">` +
+      `<title>${esc(n.label)}</title>` +
+      `<rect x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="7"/>` +
+      `<circle cx="${n.x + 11}" cy="${n.y + 16}" r="3" fill="${color}"/>` +
+      `<text x="${n.x + 20}" y="${n.y + (n.kind === "host" ? 24 : 17)}">${esc(n.label)}</text>` +
+      `<text class="sub" x="${n.x + 20}" y="${n.y + (n.kind === "host" ? 42 : 28)}">${esc(truncate(n.sub, 26))}</text>` +
+      (n.kind === "host" ? `<text class="kind" x="${n.x + 11}" y="${n.y + n.h - 6}">этот узел</text>` : "") +
+      "</g>";
+  }
+  const width = 20 + 560 + 220 * Math.max(1, Math.ceil(mods.length / 14)) + 200;
+  const height = Math.max(320, ifaces.length * 54 + 70, 26 + Math.min(mods.length, 14) * 40 + 20);
+  const svg = $("gui-graph");
+  svg.setAttribute("width", width);
+  svg.setAttribute("height", height);
+  svg.innerHTML = edges + body;
+  $("gui-hint").textContent = ifaces.length + " интерфейсов · " + mods.length + " установленных служб";
+  svg.querySelectorAll(".gui-node").forEach(g => g.addEventListener("click", () => selectGuiNode(g.dataset.id)));
+}
+function selectGuiNode(id) {
+  guiState.selected = id;
+  document.querySelectorAll(".gui-node").forEach(g =>
+    g.classList.toggle("selected", g.dataset.id === id));
+  const node = guiState.nodes.get(id);
+  if (node) renderGuiDetail(node);
+}
+function renderGuiDetail(node) {
+  $("gui-empty").hidden = true;
+  const box = $("gui-detail");
+  box.hidden = false;
+  const allow = !!(guiState.data && guiState.data.allow_apply);
+  if (node.kind === "host") {
+    const d = guiState.data;
+    box.innerHTML = `<div class="gui-form"><h2>${esc(d.host)}</h2><p class="sub">${esc(d.os)}</p>
+      <div class="kv">Шлюз<b class="mono">${esc((d.gateways || [])[0] || "нет")}</b></div>
+      <div class="kv">Конфликты<b>${Number(d.conflicts || 0)}</b></div>
+      <div class="kv">Версия<b>${esc(d.version || "")}</b></div>
+      <div class="row"><button class="btn" type="button" data-goto="overview">Обзор</button>
+      <button class="btn" type="button" data-goto="terminal">Терминал</button></div></div>`;
+    box.querySelectorAll("[data-goto]").forEach(btn => btn.addEventListener("click", () => {
+      if (btn.dataset.goto === "terminal") termOpen();
+      else location.hash = "#" + btn.dataset.goto;
+    }));
+    return;
+  }
+  if (node.kind === "iface") {
+    const iface = node.data;
+    const has = Object.prototype.hasOwnProperty.call(guiState.overrides, iface.name);
+    box.innerHTML = `<div class="gui-form"><h2>${esc(iface.name)}</h2>
+      <p class="sub">${esc(iface.state || "")} · ${esc((iface.addresses || []).join(", ") || "без адресов")}</p>
+      ${has ? `<div class="kv">Задано<b class="mono">${esc(guiState.overrides[iface.name])}</b></div>` : ""}
+      <label>Действие<select id="gui-action" class="field">
+        <option value="addr">Задать адрес</option>
+        ${has ? '<option value="clear">Сбросить заданную сеть</option>' : ""}
+        <option value="copy">Скопировать имя</option>
+      </select></label>
+      <label id="gui-cidr-row">Адрес с маской<input id="gui-cidr" class="field mono" placeholder="192.168.100.1/24"></label>
+      <div class="row"><button class="btn accent" type="button" id="gui-run">Выполнить</button></div>
+      <p class="sub">Меняется только conf/network.json (заданная сеть); интерфейс в системе не перенастраивается.</p></div>`;
+    $("gui-action").addEventListener("change", ev => {
+      $("gui-cidr-row").hidden = ev.target.value !== "addr";
+    });
+    $("gui-run").addEventListener("click", () => runGuiIface(iface));
+    return;
+  }
+  const m = node.data;
+  box.innerHTML = `<div class="gui-form"><h2>${esc(m.id)}</h2><p class="sub">${esc(m.title || "")}</p>
+    <div class="kv">Служба<b class="mono">${esc(m.service || "—")}</b></div>
+    <div class="kv">Состояние<b>${badge(m.state, m.installed)}</b></div>
+    <label>Действие<select id="gui-action" class="field">
+      <option value="plan">Показать план</option>
+      ${allow ? '<option value="apply">Применить</option>' : ""}
+      ${m.service ? '<option value="start">Запустить службу</option><option value="restart">Перезапустить службу</option><option value="stop">Остановить службу</option>' : ""}
+    </select></label>
+    <div class="row"><button class="btn accent" type="button" id="gui-run">Выполнить</button></div>
+    ${allow ? "" : '<p class="sub">Изменения доступны при запуске с --allow-apply.</p>'}</div>`;
+  $("gui-run").addEventListener("click", () => runGuiModule(m));
+}
+async function runGuiIface(iface) {
+  const action = $("gui-action").value;
+  if (action === "copy") {
+    try { await navigator.clipboard.writeText(iface.name); toast("Имя интерфейса скопировано", "ok"); }
+    catch (e) { toast("Браузер не дал доступ к буферу", "err"); }
+    return;
+  }
+  const cidr = action === "clear" ? "" : $("gui-cidr").value.trim();
+  if (action === "addr" && !cidr) { toast("Введите адрес с маской", "warn"); return; }
+  const d = await api("/api/network", {method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({iface: iface.name, cidr})});
+  toast(d.error || (cidr ? "Сохранено: " + iface.name + " = " + cidr : "Сброшено: " + iface.name),
+    d.error ? "err" : "ok");
+  loadNet(); loadGui(); load();
+}
+async function runGuiModule(m) {
+  const action = $("gui-action").value;
+  if (action === "plan") { plan(m.id); return; }
+  if (action === "apply") { await apply(m.id); loadGui(); return; }
+  await svc(m.id, action);
+  loadGui();
+}
+$("gui-refresh").addEventListener("click", loadGui);
 
 /* ---- запуск ----------------------------------------------------- */
 $("net-set").addEventListener("click", setNet);

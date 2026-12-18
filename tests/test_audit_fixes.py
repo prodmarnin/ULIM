@@ -453,13 +453,15 @@ class WebAuditTest(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.skipTest("node не установлен")
-        match = re.search(r"<script>(.*?)</script>", HTML, re.S)
+        match = re.search(r"<script[^>]*>(.*?)</script>", HTML, re.S)
         self.assertIsNotNone(match)
+        blocks = re.findall(r"<script[^>]*>(.*?)</script>", HTML, re.S)
         with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "panel.js"
-            path.write_text(match.group(1), encoding="utf-8")
-            out = subprocess.run([node, "--check", str(path)], capture_output=True, text=True)
-        self.assertEqual(out.returncode, 0, out.stderr)
+            for index, block in enumerate(blocks):
+                path = Path(tmp) / f"panel-{index}.js"
+                path.write_text(block, encoding="utf-8")
+                out = subprocess.run([node, "--check", str(path)], capture_output=True, text=True)
+                self.assertEqual(out.returncode, 0, out.stderr)
 
     def test_non_ascii_basic_auth_returns_401(self):
         from web.server import Handler

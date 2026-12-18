@@ -14,6 +14,7 @@ import atexit
 import base64
 import hmac
 import json
+import logging
 import os
 import pty
 import re
@@ -37,6 +38,16 @@ IFACE_MAX_LEN = 15
 # Сериализует изменяющие операции (применение, службы, заданная сеть),
 # чтобы параллельные запросы не перезаписывали бэкапы/state/network.json.
 MUTATION_LOCK = threading.Lock()
+# Защита от подбора пароля: неудачные входы считаются по IP в скользящем окне.
+AUTH_LOCK = threading.Lock()
+AUTH_FAILURES: dict[str, list[float]] = {}
+AUTH_WINDOW = 60.0   # окно подсчёта, секунд
+AUTH_MAX_FAILS = 5  # неудач в окне до блокировки
+AUTH_BLOCK = 30.0   # сколько длится блокировка, секунд
+# Тяжёлые API (health всех модулей, сводный план) выполняются по одному.
+HEAVY_LOCK = threading.Lock()
+
+log = logging.getLogger("ulim.web")
 
 HTML = r"""<!doctype html>
 <html lang="ru">
@@ -46,7 +57,7 @@ HTML = r"""<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='12' fill='%232f5fd0'/%3E%3Cpath d='M13 21c0-6.5 4.8-11.5 11-11.5S35 14.5 35 21v2.5c0 7.4-4.8 12.5-11 12.5s-11-5.1-11-12.5z' fill='none' stroke='white' stroke-width='3.4' stroke-linejoin='round'/%3E%3Cpath d='M14.5 14.5 L10.5 5.5 L21 10.5 Z' fill='white'/%3E%3Cpath d='M33.5 14.5 L37.5 5.5 L27 10.5 Z' fill='white'/%3E%3Ccircle cx='19.5' cy='23' r='1.9' fill='white'/%3E%3Ccircle cx='28.5' cy='23' r='1.9' fill='white'/%3E%3Cpath d='M24 29 l-2.4 -2.6 h4.8 z' fill='white'/%3E%3C/svg%3E">
-<script>
+<script nonce="__CSP_NONCE__">
 (function () {
   var t = null;
   try { t = localStorage.getItem('ulim-theme'); } catch (e) {}
@@ -310,6 +321,7 @@ select.field { cursor: pointer; }
 .topo-edge.cold { opacity: .05 !important; }
 .topo-kind { font: 10px var(--mono); letter-spacing: .02em; }
 .topo-node rect { fill: var(--surface); stroke: var(--line-strong); stroke-width: 1; }
+.topo-node { cursor: grab; }
 .topo-node text { fill: var(--ink); font: 10.5px var(--sans); }
 .topo-node.assumed rect { stroke: var(--warn-dot); }
 .topo-node.unknown rect { stroke-dasharray: 3 2; }
@@ -320,6 +332,15 @@ select.field { cursor: pointer; }
 .topo-legend i { width: 9px; height: 9px; border-radius: 3px; border: 1px solid var(--line-strong); }
 .topo-legend i.assumed { border-color: var(--warn-dot); }
 .topo-legend i.unknown { border-style: dashed; }
+.topo-detail {
+  margin: 0 16px 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--surface-2); font-size: 12.5px; display: grid; gap: 7px;
+}
+.topo-detail .links { display: flex; flex-wrap: wrap; gap: 4px; }
+.topo-detail .links span {
+  font: 11px var(--mono); color: var(--muted); background: var(--surface);
+  border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px;
+}
 
 /* ---- проверка и логи -------------------------------------------- */
 .check-row { display: flex; align-items: center; gap: 9px; padding: 7px 16px; border-bottom: 1px solid var(--line); }
@@ -576,8 +597,8 @@ pre {
               <div class="net-form">
                 <select class="field" id="iface" aria-label="Интерфейс"></select>
                 <input class="field mono" id="cidr" placeholder="192.168.100.1/24" size="18" aria-label="Адрес с маской">
-                <button class="btn" type="button" onclick="setNet()">Задать</button>
-                <button class="btn" type="button" onclick="clearNet()">Сбросить</button>
+                <button class="btn" type="button" id="net-set">Задать</button>
+                <button class="btn" type="button" id="net-clear">Сбросить</button>
               </div>
               <p class="net-path" id="net-path"></p>
             </div>
@@ -594,6 +615,7 @@ pre {
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 12h14M12 5v14"/></svg>
                 </button>
                 <button class="btn small" type="button" id="topo-fit">Вписать</button>
+                <button class="btn small" type="button" id="topo-reset">Сбросить вид</button>
                 <button class="icon-btn small" type="button" id="topo-refresh" aria-label="Обновить топологию">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 5v5h-5"/><path d="M20 10a8 8 0 1 1-2.34-5.66L20 5"/></svg>
                 </button>
@@ -602,6 +624,7 @@ pre {
             <div class="topo-wrap" id="topo-wrap">
               <svg id="topo-graph" role="img" aria-label="Граф топологии" width="100" height="40"></svg>
             </div>
+            <div class="topo-detail" id="topo-detail" hidden></div>
             <div class="topo-legend">
               <span><i></i>confirmed</span>
               <span><i class="assumed"></i>assumed</span>
@@ -647,7 +670,7 @@ pre {
       <section class="view" id="view-health" data-view="health" hidden>
         <div class="page-head">
           <div><h1>Проверка инфраструктуры</h1><p>Health-проверки установленных модулей</p></div>
-          <button class="btn" type="button" id="health-run" onclick="checkHealth()">Запустить проверку</button>
+          <button class="btn" type="button" id="health-run">Запустить проверку</button>
         </div>
         <div class="panel wide">
           <div id="health" class="stack"><p class="empty">Проверка ещё не запускалась</p></div>
@@ -657,7 +680,7 @@ pre {
       <section class="view" id="view-logs" data-view="logs" hidden>
         <div class="page-head">
           <div><h1>Логи</h1><p>Последний журнал ULIM</p></div>
-          <button class="btn" type="button" onclick="showLogs()">Показать</button>
+          <button class="btn" type="button" id="logs-show">Показать</button>
         </div>
         <div class="panel wide">
           <div class="log-head"><span class="dim" style="font-size:12.5px">Хвост журнала</span><span class="path" id="log-path"></span></div>
@@ -668,7 +691,7 @@ pre {
       <section class="view" id="view-journal" data-view="journal" hidden>
         <div class="page-head">
           <div><h1>Журнал действий</h1><p>Что менялось из веб-панели: применение, службы, сеть</p></div>
-          <button class="btn" type="button" onclick="loadActions()">Обновить</button>
+          <button class="btn" type="button" id="actions-refresh">Обновить</button>
         </div>
         <div class="panel wide">
           <div class="table-wrap">
@@ -723,7 +746,7 @@ pre {
 
 <div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
 
-<script>
+<script nonce="__CSP_NONCE__">
 "use strict";
 const $ = id => document.getElementById(id);
 
@@ -939,62 +962,59 @@ const KIND_COLORS = {
 };
 const kindColor = kind => KIND_COLORS[kind] || "#98a1ab";
 
-function renderTopoGraph(nodes) {
-  const byKind = new Map();
-  for (const node of nodes) {
-    if (!byKind.has(node.kind)) byKind.set(node.kind, []);
-    byKind.get(node.kind).push(node);
+const TOPO_LAYOUT_KEY = "ulim-topo-layout";
+const topoState = {
+  info: new Map(), base: new Map(), pos: new Map(), offsets: {},
+  kinds: [], colW: 176, rowH: 26, padX: 12, padY: 34, nodeW: 154, nodeH: 18,
+  pairs: new Map(), perNode: new Map(), anchorIdx: new Map(),
+};
+function loadTopoLayout() {
+  try { return JSON.parse(localStorage.getItem(TOPO_LAYOUT_KEY)) || {}; }
+  catch (e) { return {}; }
+}
+function saveTopoLayout() {
+  try { localStorage.setItem(TOPO_LAYOUT_KEY, JSON.stringify(topoState.offsets)); } catch (e) {}
+}
+function topoApplyOffsets() {
+  const s = topoState;
+  s.pos.clear();
+  for (const [id, p] of s.base) {
+    const off = s.offsets[id] || [0, 0];
+    s.pos.set(id, {x: p.x + off[0], y: p.y + off[1], col: p.col});
   }
-  const kinds = [...byKind.keys()].sort((a, b) =>
-    ((TOPO_ORDER.indexOf(a) + 1) || 99) - ((TOPO_ORDER.indexOf(b) + 1) || 99) || a.localeCompare(b));
-  const colW = 176, rowH = 26, padX = 12, padY = 34, nodeW = 154, nodeH = 18;
-  const info = new Map(nodes.map(n => [n.id, n]));
-  const pos = new Map();
-  let maxRows = 0;
-  kinds.forEach((kind, ci) => {
-    const list = byKind.get(kind);
-    maxRows = Math.max(maxRows, list.length);
-    list.forEach((node, ri) => pos.set(node.id, {x: padX + ci * colW, y: padY + ri * rowH, col: ci}));
-  });
-
-  // уникальные пары: по проводу на связь
-  const pairs = new Map();
-  for (const node of nodes) {
-    for (const other of node.edges || []) {
-      if (!pos.has(other) || other === node.id) continue;
-      const key = node.id < other ? node.id + "|" + other : other + "|" + node.id;
-      if (!pairs.has(key)) pairs.set(key, [node.id, other]);
-    }
+}
+function topoAnchors() {
+  const s = topoState;
+  s.perNode.clear();
+  for (const [a, b] of s.pairs.values()) {
+    if (!s.perNode.has(a)) s.perNode.set(a, []);
+    if (!s.perNode.has(b)) s.perNode.set(b, []);
+    s.perNode.get(a).push(b);
+    s.perNode.get(b).push(a);
   }
-
-  // у каждого узла свой порядок проводов по вертикали
-  const perNode = new Map();
-  for (const [a, b] of pairs.values()) {
-    if (!perNode.has(a)) perNode.set(a, []);
-    if (!perNode.has(b)) perNode.set(b, []);
-    perNode.get(a).push(b);
-    perNode.get(b).push(a);
+  s.anchorIdx.clear();
+  for (const [id, list] of s.perNode) {
+    list.sort((a, b) => s.pos.get(a).y - s.pos.get(b).y);
+    list.forEach((other, i) => s.anchorIdx.set(id + "|" + other, i));
   }
-  const anchorIndex = new Map();
-  for (const [id, list] of perNode) {
-    list.sort((a, b) => pos.get(a).y - pos.get(b).y);
-    list.forEach((other, i) => anchorIndex.set(id + "|" + other, i));
-  }
-  function anchor(id, other) {
-    const p = pos.get(id), q = pos.get(other);
-    const list = perNode.get(id) || [];
-    const i = anchorIndex.get(id + "|" + other) || 0;
-    const y = p.y + nodeH * (i + 1) / (list.length + 1);
-    return {x: q.x >= p.x ? p.x + nodeW : p.x, y};
-  }
-
+}
+function topoAnchor(id, other) {
+  const s = topoState;
+  const p = s.pos.get(id), q = s.pos.get(other);
+  const list = s.perNode.get(id) || [];
+  const i = s.anchorIdx.get(id + "|" + other) || 0;
+  const y = p.y + s.nodeH * (i + 1) / (list.length + 1);
+  return {x: q.x >= p.x ? p.x + s.nodeW : p.x, y};
+}
+function topoWiresHtml() {
+  const s = topoState;
   let defs = "", wires = "";
   let e = 0;
-  for (const [a, b] of pairs.values()) {
-    const pa = pos.get(a), pb = pos.get(b);
-    const A = anchor(a, b), B = anchor(b, a);
-    const ca = kindColor((info.get(a) || {}).kind);
-    const cb = kindColor((info.get(b) || {}).kind);
+  for (const [a, b] of s.pairs.values()) {
+    const pa = s.pos.get(a), pb = s.pos.get(b);
+    const A = topoAnchor(a, b), B = topoAnchor(b, a);
+    const ca = kindColor((s.info.get(a) || {}).kind);
+    const cb = kindColor((s.info.get(b) || {}).kind);
     const cols = Math.abs(pa.col - pb.col);
     const opacity = cols <= 1 ? .85 : cols === 2 ? .55 : .3;
     const width = cols <= 1 ? 1.2 : 1;
@@ -1009,25 +1029,77 @@ function renderTopoGraph(nodes) {
       `stroke="url(#tg${e})" stroke-width="${width}" stroke-opacity="${opacity}" stroke-linecap="round"/>`;
     e += 1;
   }
-
+  return {defs, wires};
+}
+function topoRenderWires() {
+  const {defs, wires} = topoWiresHtml();
+  const holder = document.getElementById("topo-wires");
+  if (holder) holder.innerHTML = `<defs>${defs}</defs>` + wires;
+}
+function showTopoNode(id) {
+  const node = topoState.info.get(id);
+  if (!node) return;
+  const level = node.confidence === "confirmed" ? "ok" : node.confidence === "assumed" ? "warn" : "dim";
+  const box = $("topo-detail");
+  box.hidden = false;
+  box.innerHTML = `<div><b>${esc(node.label)}</b> ` +
+    `<span class="badge ${level}">${esc(node.confidence)}</span> ` +
+    `<span class="mono dim">${esc(node.kind)}</span></div>` +
+    `<div class="links">${(node.edges || []).map(other =>
+      `<span>${esc(other)}</span>`).join("") || "<span>связей нет</span>"}</div>`;
+}
+function renderTopoGraph(nodes) {
+  const s = topoState;
+  const byKind = new Map();
+  for (const node of nodes) {
+    if (!byKind.has(node.kind)) byKind.set(node.kind, []);
+    byKind.get(node.kind).push(node);
+  }
+  s.info = new Map(nodes.map(n => [n.id, n]));
+  s.kinds = [...byKind.keys()].sort((a, b) =>
+    ((TOPO_ORDER.indexOf(a) + 1) || 99) - ((TOPO_ORDER.indexOf(b) + 1) || 99) || a.localeCompare(b));
+  s.base.clear();
+  let maxRows = 0;
+  s.kinds.forEach((kind, ci) => {
+    const list = byKind.get(kind);
+    maxRows = Math.max(maxRows, list.length);
+    list.forEach((node, ri) =>
+      s.base.set(node.id, {x: s.padX + ci * s.colW, y: s.padY + ri * s.rowH, col: ci}));
+  });
+  s.pairs.clear();
+  for (const node of nodes) {
+    for (const other of node.edges || []) {
+      if (!s.base.has(other) || other === node.id) continue;
+      const key = node.id < other ? node.id + "|" + other : other + "|" + node.id;
+      if (!s.pairs.has(key)) s.pairs.set(key, [node.id, other]);
+    }
+  }
+  s.offsets = loadTopoLayout();
+  topoApplyOffsets();
+  topoAnchors();
+  const {defs, wires} = topoWiresHtml();
   let body = "";
-  kinds.forEach((kind, ci) => {
-    const x = padX + ci * colW;
+  s.kinds.forEach((kind) => {
+    const list = byKind.get(kind);
+    const x = s.padX + s.colW * s.kinds.indexOf(kind);
     body += `<text class="topo-kind" x="${x}" y="16" fill="${kindColor(kind)}">${esc(kind)}</text>`;
-    byKind.get(kind).forEach(node => {
-      const p = pos.get(node.id);
+    list.forEach(node => {
+      const off = s.offsets[node.id] || [0, 0];
+      const p = s.base.get(node.id);
       const label = node.label.length > 21 ? node.label.slice(0, 20) + "…" : node.label;
-      body += `<g class="topo-node ${esc(node.confidence)}" data-node="${esc(node.id)}">` +
+      body += `<g class="topo-node ${esc(node.confidence)}" data-node="${esc(node.id)}" ` +
+        `transform="translate(${off[0]} ${off[1]})">` +
         `<title>${esc(node.label)}</title>` +
-        `<rect x="${p.x}" y="${p.y}" width="${nodeW}" height="${nodeH}" rx="4"/>` +
-        `<circle cx="${p.x + 7}" cy="${p.y + nodeH / 2}" r="2.4" fill="${kindColor(node.kind)}"/>` +
+        `<rect x="${p.x}" y="${p.y}" width="${s.nodeW}" height="${s.nodeH}" rx="4"/>` +
+        `<circle cx="${p.x + 7}" cy="${p.y + s.nodeH / 2}" r="2.4" fill="${kindColor(node.kind)}"/>` +
         `<text x="${p.x + 13}" y="${p.y + 12.5}">${esc(label)}</text></g>`;
     });
   });
   const svg = $("topo-graph");
-  svg.dataset.w = padX * 2 + kinds.length * colW - (colW - nodeW);
-  svg.dataset.h = padY + maxRows * rowH + 8;
-  svg.innerHTML = `<g id="topo-viewport"><defs>${defs}</defs>` + wires + body + "</g>";
+  svg.dataset.w = s.padX * 2 + s.kinds.length * s.colW - (s.colW - s.nodeW);
+  svg.dataset.h = s.padY + maxRows * s.rowH + 8;
+  svg.innerHTML = `<g id="topo-viewport"><g id="topo-wires"><defs>${defs}</defs>${wires}</g>` +
+    `<g id="topo-nodes">${body}</g></g>`;
   if (!svg.dataset.init) {
     if (topoFit()) svg.dataset.init = "1";
   } else {
@@ -1113,19 +1185,53 @@ let topoDrag = null;
 const topoWrap = $("topo-wrap");
 topoWrap.addEventListener("pointerdown", ev => {
   if (ev.button !== 0) return;
-  topoDrag = {sx: ev.clientX, sy: ev.clientY, ox: topoView.x, oy: topoView.y};
-  topoWrap.setPointerCapture(ev.pointerId);
+  const nodeGroup = ev.target.closest && ev.target.closest(".topo-node");
+  if (nodeGroup) {
+    const id = nodeGroup.dataset.node;
+    const off = topoState.offsets[id] || [0, 0];
+    topoDrag = {mode: "node", id, group: nodeGroup, sx: ev.clientX, sy: ev.clientY,
+                ox: off[0], oy: off[1], moved: false};
+  } else {
+    topoDrag = {mode: "pan", sx: ev.clientX, sy: ev.clientY,
+                ox: topoView.x, oy: topoView.y, moved: false};
+  }
+  try { topoWrap.setPointerCapture(ev.pointerId); } catch (e) {}
   topoWrap.classList.add("grabbing");
 });
 topoWrap.addEventListener("pointermove", ev => {
   if (!topoDrag) return;
-  topoView.x = topoDrag.ox + ev.clientX - topoDrag.sx;
-  topoView.y = topoDrag.oy + ev.clientY - topoDrag.sy;
-  topoApply();
+  const dx = ev.clientX - topoDrag.sx, dy = ev.clientY - topoDrag.sy;
+  if (Math.abs(dx) + Math.abs(dy) > 4) topoDrag.moved = true;
+  if (topoDrag.mode === "pan") {
+    topoView.x = topoDrag.ox + dx;
+    topoView.y = topoDrag.oy + dy;
+    topoApply();
+  } else {
+    topoState.offsets[topoDrag.id] = [topoDrag.ox + dx / topoView.k,
+                                     topoDrag.oy + dy / topoView.k];
+    topoApplyOffsets();
+    topoAnchors();
+    topoRenderWires();
+    const off = topoState.offsets[topoDrag.id];
+    topoDrag.group.setAttribute("transform", `translate(${off[0]} ${off[1]})`);
+  }
 });
-const topoEndDrag = () => { topoDrag = null; topoWrap.classList.remove("grabbing"); };
+const topoEndDrag = () => {
+  if (topoDrag && topoDrag.mode === "node") {
+    if (topoDrag.moved) saveTopoLayout();
+    else showTopoNode(topoDrag.id);
+  }
+  topoDrag = null;
+  topoWrap.classList.remove("grabbing");
+};
 topoWrap.addEventListener("pointerup", topoEndDrag);
 topoWrap.addEventListener("pointercancel", topoEndDrag);
+$("topo-reset").addEventListener("click", () => {
+  topoState.offsets = {};
+  saveTopoLayout();
+  $("topo-detail").hidden = true;
+  loadTopology();
+});
 $("topo-refresh").addEventListener("click", loadTopology);
 
 /* ---- план ------------------------------------------------------- */
@@ -1479,6 +1585,11 @@ document.addEventListener("keydown", ev => {
 });
 
 /* ---- запуск ----------------------------------------------------- */
+$("net-set").addEventListener("click", setNet);
+$("net-clear").addEventListener("click", clearNet);
+$("health-run").addEventListener("click", checkHealth);
+$("logs-show").addEventListener("click", showLogs);
+$("actions-refresh").addEventListener("click", loadActions);
 $("refresh").addEventListener("click", () => { load(true); loadNet(); loadTopology(); loadMetrics(); });
 route();
 load();
@@ -2016,6 +2127,45 @@ class Handler(BaseHTTPRequestHandler):
         return hmac.compare_digest(password.encode("utf-8"),
                                    str(self.password).encode("utf-8"))
 
+    def _auth_state(self) -> str:
+        """ok | bad | blocked: неудачные входы считаются по IP."""
+        ip = str(self.client_address[0]) if self.client_address else "?"
+        now = time.time()
+        if not self.headers.get("Authorization"):
+            # без заголовка это не попытка подбора: не копим неудачи
+            return "bad"
+        with AUTH_LOCK:
+            fails = [t for t in AUTH_FAILURES.get(ip, []) if now - t < AUTH_WINDOW]
+            if fails:
+                AUTH_FAILURES[ip] = fails
+            else:
+                AUTH_FAILURES.pop(ip, None)
+            if len(fails) >= AUTH_MAX_FAILS and now - fails[-1] < AUTH_BLOCK:
+                return "blocked"
+        if self._auth_ok():
+            with AUTH_LOCK:
+                AUTH_FAILURES.pop(ip, None)
+            return "ok"
+        with AUTH_LOCK:
+            AUTH_FAILURES.setdefault(ip, []).append(now)
+            if len(AUTH_FAILURES) > 1000:  # не растим память от множества IP
+                stale = [k for k, v in AUTH_FAILURES.items()
+                         if not v or now - v[-1] > AUTH_WINDOW]
+                for key in stale[:500]:
+                    AUTH_FAILURES.pop(key, None)
+        return "bad"
+
+    def _check_auth(self) -> bool:
+        """True, если запрос можно обрабатывать; иначе ответ уже отправлен."""
+        auth_state = self._auth_state()
+        if auth_state == "ok":
+            return True
+        if auth_state == "blocked":
+            self._json({"error": "слишком много неудачных попыток входа; подождите 30 секунд"}, 429)
+        else:
+            self._unauthorized()
+        return False
+
     def _same_origin(self) -> bool:
         """Origin/Referer (если есть) должны указывать на наш же Host."""
         host = self.headers.get("Host", "").strip().lower()
@@ -2039,21 +2189,25 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"error": "запрос отклонён: требуется Content-Type "
                              "application/json и тот же источник"}, 403)
 
-    def _send(self, code: int, body: str, ctype: str = "application/json; charset=utf-8") -> None:
+    def _send(self, code: int, body: str, ctype: str = "application/json; charset=utf-8",
+              nonce: str = "") -> None:
         data = body.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
         if ctype.startswith("text/html"):
             # Вся панель — один самодостаточный документ: внешние ресурсы
-            # запрещены, запросы к API — только к этому же источнику.
+            # запрещены, скрипты только с nonce, запросы к API — к этому же
+            # источнику.
+            script_rules = f"'nonce-{nonce}'" if nonce else "'none'"
             self.send_header(
                 "Content-Security-Policy",
                 "default-src 'none'; style-src 'unsafe-inline'; "
-                "script-src 'unsafe-inline'; connect-src 'self'; "
+                f"script-src {script_rules}; connect-src 'self'; "
                 "img-src 'self' data:; base-uri 'none'; form-action 'none'; "
                 "frame-ancestors 'none'",
             )
@@ -2071,11 +2225,13 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- маршруты ------------------------------------------------------
     def do_GET(self) -> None:  # noqa: N802
-        if not self._auth_ok():
-            return self._unauthorized()
+        if not self._check_auth():
+            return
         path = urlparse(self.path).path
         if path in ("/", "/index.html"):
-            return self._send(200, HTML, "text/html; charset=utf-8")
+            nonce = secrets.token_urlsafe(16)
+            return self._send(200, HTML.replace("__CSP_NONCE__", nonce),
+                              "text/html; charset=utf-8", nonce=nonce)
         if path == "/api/status":
             return self._safe(lambda: {**status_payload(), "allow_apply": self.allow_apply})
         if path == "/api/topology":
@@ -2085,13 +2241,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/logs":
             return self._safe(logs_payload)
         if path == "/api/health":
-            return self._safe(health_payload)
+            return self._heavy(health_payload)
         if path == "/api/metrics":
             return self._safe(metrics_payload)
         if path == "/api/actions":
             return self._safe(actions_payload)
         if path == "/api/plan-all":
-            return self._safe(plan_all_payload)
+            return self._heavy(plan_all_payload)
         if path == "/api/terminal/output":
             if not self.allow_apply:
                 return self._json({"error": "терминал из веба запрещён: запустите с --allow-apply"}, 403)
@@ -2111,15 +2267,29 @@ class Handler(BaseHTTPRequestHandler):
         """Ошибка обнаружения не роняет сервер, а уходит в JSON."""
         try:
             payload = builder()
-        except Exception as exc:
-            return self._json({"error": f"{type(exc).__name__}: {exc}"}, 500)
+        except Exception:
+            log.exception("ошибка обработки запроса %s", self.path)
+            return self._json({"error": "внутренняя ошибка сервера"}, 500)
         if isinstance(payload, dict) and payload.get("error"):
             return self._json(payload, error_code)
         return self._json(payload, 200)
 
+    def _heavy(self, builder) -> None:
+        """Тяжёлая операция: не больше одной одновременно (иначе 429)."""
+        if not HEAVY_LOCK.acquire(blocking=False):
+            return self._json({"error": "операция уже выполняется, подождите"}, 429)
+        try:
+            payload = builder()
+        except Exception:
+            log.exception("ошибка тяжёлой операции %s", self.path)
+            return self._json({"error": "внутренняя ошибка сервера"}, 500)
+        finally:
+            HEAVY_LOCK.release()
+        return self._json(payload, 200)
+
     def do_POST(self) -> None:  # noqa: N802
-        if not self._auth_ok():
-            return self._unauthorized()
+        if not self._check_auth():
+            return
         path = urlparse(self.path).path
         raw_length = self.headers.get("Content-Length")
         try:

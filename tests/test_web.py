@@ -58,6 +58,33 @@ class WebServerTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("ULIM", body)
 
+    def test_index_csp_nonce(self):
+        request = urllib.request.Request(self.base + "/", headers={"Authorization": AUTH})
+        with urllib.request.urlopen(request, timeout=5) as resp:
+            csp = resp.headers.get("Content-Security-Policy", "")
+            body = resp.read().decode()
+        self.assertIn("script-src 'nonce-", csp)
+        script_rules = csp.split("script-src", 1)[1].split(";", 1)[0]
+        self.assertNotIn("'unsafe-inline'", script_rules)
+        self.assertNotIn("__CSP_NONCE__", body)
+        self.assertNotIn("onclick=", body)
+
+    def test_auth_rate_limit(self):
+        from web import server as web_server
+
+        bad = "Basic " + base64.b64encode(b"admin:wrong").decode()
+        with web_server.AUTH_LOCK:
+            web_server.AUTH_FAILURES.clear()
+        try:
+            for _ in range(web_server.AUTH_MAX_FAILS):
+                self.assertEqual(self._request("/", auth=bad)[0], 401)
+            # даже верный пароль не проверяется, пока идёт блокировка
+            self.assertEqual(self._request("/", auth=AUTH)[0], 429)
+        finally:
+            with web_server.AUTH_LOCK:
+                web_server.AUTH_FAILURES.clear()
+        self.assertEqual(self._request("/", auth=AUTH)[0], 200)
+
     def test_status_api(self):
         snapshot = SimpleNamespace(
             system=SimpleNamespace(hostname="test-host", label="TestOS"),

@@ -1681,108 +1681,154 @@ function selectGuiMachine(id) {
   const machine = guiState.machines.find(m => m.id === id);
   if (machine) renderGuiDetail(machine);
 }
+const EXAM_TASKS = [
+  {g: "Модуль 1 · Сетевая инфраструктура", items: [
+    {t: "Имена устройств (FQDN)", a: "terminal", hint: "hostnamectl set-hostname hq-srv.au-team.irpo"},
+    {t: "IPv4, подсети, шлюзы", a: "network"},
+    {t: "ISP: адресация, маршруты, NAT", m: "nat"},
+    {t: "ISP: DHCP для внешнего интерфейса", m: "dhcpd"},
+    {t: "Учётные записи и sudo без пароля", m: "users"},
+    {t: "VLAN 100/200/999 и маршрутизация", m: "vlan"},
+    {t: "SSH: порт 2026, баннер, лимит попыток", m: "sshd"},
+    {t: "GRE / IP-in-IP туннель", m: "gre"},
+    {t: "OSPF на туннеле с паролем", m: "frr"},
+    {t: "NAT на HQ-RTR и BR-RTR", m: "nat"},
+    {t: "DHCP для HQ-CLI", m: "dhcpd"},
+    {t: "DNS au-team.irpo (A/PTR)", m: "bind"},
+    {t: "NTP и часовой пояс", m: "chrony"},
+  ]},
+  {g: "Модуль 2 · Сетевое администрирование", items: [
+    {t: "Samba DC, домен, пользователи hq", m: "samba-dc"},
+    {t: "RAID0 md0, ext4, /raid", m: "raid"},
+    {t: "NFS-сервер /raid/nfs", m: "nfs-server"},
+    {t: "NFS-клиент и автомонтирование", m: "nfs-client"},
+    {t: "Ansible на BR-SRV", m: "ansible"},
+    {t: "Docker-стек testapp + db", m: "docker"},
+    {t: "Apache", m: "httpd"},
+    {t: "MariaDB webdb", m: "mariadb"},
+    {t: "PHP-FPM", m: "php-fpm"},
+    {t: "Nginx reverse proxy и web-auth", m: "nginx"},
+    {t: "Статические NAT-пробросы 8080/2026", m: "nat"},
+    {t: "Яндекс Браузер на HQ-CLI", m: "yandex-browser"},
+  ]},
+  {g: "Модуль 3 · Эксплуатация объектов инфраструктуры", items: [
+    {t: "Импорт пользователей в домен", m: "domain-users"},
+    {t: "Центр сертификации и HTTPS", m: "ca"},
+    {t: "Шифрованный туннель", m: "wireguard"},
+    {t: "Межсетевой экран на маршрутизаторах", m: "firewalld"},
+    {t: "Принт-сервер CUPS (pdf)", m: "cups"},
+    {t: "Сбор логов и ротация", m: "rsyslog"},
+    {t: "Мониторинг: Prometheus", m: "prometheus"},
+    {t: "Агент мониторинга", m: "node-exporter"},
+    {t: "Grafana", m: "grafana"},
+    {t: "Fail2ban для SSH", m: "fail2ban"},
+    {t: "Резервное копирование", m: "borg"},
+  ]},
+];
+
 function renderGuiDetail(machine) {
   $("gui-empty").hidden = true;
   const box = $("gui-detail");
   box.hidden = false;
-  box.innerHTML = `<div class="gui-form"><h2>${esc(machine.name)}</h2>
-    <p class="sub">${esc(machine.kind === "local"
-      ? "Локальный узел · " + (machine.detail || "")
-      : machine.user + "@" + machine.host + ":" + machine.port)}</p>
-    <label>Настройка<select id="gui-menu" class="field">
-      ${machine.kind === "local"
-        ? `<option value="iface">Интерфейсы и сеть</option>
-           <option value="service">Службы и модули</option>
-           <option value="health">Проверка инфраструктуры</option>
-           <option value="terminal">Терминал</option>`
-        : `<option value="probe">Проверить доступность (SSH)</option>
-           <option value="copy">Скопировать адрес</option>`}
-    </select></label>
-    <div id="gui-subpanel"></div>
-    <div class="row"><button class="btn accent" type="button" id="gui-run">Выполнить</button></div></div>`;
-  const menu = $("gui-menu");
-  const render = () => renderGuiSub(machine, menu.value);
-  menu.addEventListener("change", render);
-  render();
-  $("gui-run").addEventListener("click", () => runGui(machine, menu.value));
-}
-function renderGuiSub(machine, kind) {
-  const box = $("gui-subpanel");
   if (machine.kind === "remote") {
-    box.innerHTML = kind === "probe"
-      ? '<p class="sub">Проверит SSH-доступ и наличие python3 на узле; ничего не меняет.</p>' : "";
+    box.innerHTML = `<div class="gui-form"><h2>${esc(machine.name)}</h2>
+      <p class="sub">${esc(machine.user + "@" + machine.host + ":" + machine.port)}</p>
+      <label>Настройка<select id="gui-menu" class="field">
+        <option value="probe">Проверить доступность (SSH)</option>
+        <option value="copy">Скопировать адрес</option>
+      </select></label>
+      <div class="row"><button class="btn accent" type="button" id="gui-run">Выполнить</button></div>
+      <p class="sub">Полная настройка выполняется на самой машине через ULIM/терминал.</p></div>`;
+    $("gui-run").addEventListener("click", () => runRemoteGui(machine, $("gui-menu").value));
     return;
   }
-  const d = guiState.status;
-  if (kind === "iface") {
-    const ifaces = (d && d.interfaces) || [];
+  const options = EXAM_TASKS.map((group, gi) =>
+    `<optgroup label="${esc(group.g)}">` +
+    group.items.map((item, ii) =>
+      `<option value="${gi}:${ii}">${esc(item.t)}</option>`).join("") +
+    "</optgroup>").join("");
+  box.innerHTML = `<div class="gui-form"><h2>${esc(machine.name)}</h2>
+    <p class="sub">Локальный узел · ${esc(machine.detail || "")}</p>
+    <label>Настройка по КОД<select id="gui-task" class="field">${options}</select></label>
+    <div id="gui-task-panel"></div></div>`;
+  $("gui-task").addEventListener("change", renderTaskPanel);
+  renderTaskPanel();
+}
+function currentTask() {
+  const parts = ($("gui-task").value || "0:0").split(":").map(Number);
+  const group = EXAM_TASKS[parts[0]];
+  return group ? group.items[parts[1]] : null;
+}
+function renderTaskPanel() {
+  const item = currentTask();
+  const box = $("gui-task-panel");
+  if (!item) { box.innerHTML = ""; return; }
+  const allow = !!(guiState.status && guiState.status.allow_apply);
+  if (item.a === "network") {
+    const ifaces = (guiState.status && guiState.status.interfaces) || [];
     const overrides = (guiState.net && guiState.net.overrides) || {};
-    box.innerHTML = `<label>Интерфейс<select id="gui-iface" class="field">
+    box.innerHTML = `<div class="kv">Инструмент<b>заданная сеть</b></div>
+      <label>Интерфейс<select id="gui-iface" class="field">
         ${ifaces.map(i => `<option value="${esc(i.name)}">${esc(i.name)} · ${esc(i.state)}` +
           (overrides[i.name] ? " · задано " + esc(overrides[i.name]) : "") + "</option>").join("")}
       </select></label>
       <label>Действие<select id="gui-iface-action" class="field">
         <option value="addr">Задать адрес</option><option value="clear">Сбросить заданную сеть</option>
       </select></label>
-      <label id="gui-cidr-row">Адрес с маской<input id="gui-cidr" class="field mono" placeholder="192.168.100.1/24"></label>`;
+      <label id="gui-cidr-row">Адрес с маской<input id="gui-cidr" class="field mono" placeholder="192.168.100.1/24"></label>
+      <div class="row"><button class="btn accent" type="button" id="gui-run">Выполнить</button></div>`;
     $("gui-iface-action").addEventListener("change", ev => {
       $("gui-cidr-row").hidden = ev.target.value !== "addr";
     });
-  } else if (kind === "service") {
-    const mods = (d && d.modules) || [];
-    const allow = !!(d && d.allow_apply);
-    box.innerHTML = `<label>Модуль<select id="gui-module" class="field">
-        ${mods.map(m => `<option value="${esc(m.id)}">${esc(m.id)} · ${esc(m.state)}</option>`).join("")}
-      </select></label>
-      <label>Действие<select id="gui-svc-action" class="field">
-        <option value="plan">Показать план</option>
-        ${allow ? '<option value="apply">Применить</option>' : ""}
-        <option value="start">Запустить службу</option>
-        <option value="restart">Перезапустить службу</option>
-        <option value="stop">Остановить службу</option>
-      </select></label>
-      ${allow ? "" : '<p class="sub">Изменения доступны при запуске с --allow-apply.</p>'}`;
-  } else if (kind === "health") {
-    box.innerHTML = '<p class="sub">Проверит все установленные модули (может занять до минуты).</p>';
-  } else if (kind === "terminal") {
-    box.innerHTML = '<p class="sub">Откроет встроенный терминал на этом узле.</p>';
-  }
-}
-async function runGui(machine, kind) {
-  if (machine.kind === "remote") {
-    if (kind === "copy") {
-      try { await navigator.clipboard.writeText(machine.host + ":" + machine.port); toast("Адрес скопирован", "ok"); }
-      catch (e) { toast("Браузер не дал доступ к буферу", "err"); }
-      return;
-    }
-    toast("Проверяю SSH " + machine.name + "…", "");
-    const d = await api("/api/machine/probe?name=" + encodeURIComponent(machine.id), null, 30000);
-    toast(d.error || ("SSH " + machine.name + ": " + (d.ok ? "OK" : "FAIL") + " · " + (d.detail || "")),
-      d.error || !d.ok ? "err" : "ok");
+    $("gui-run").addEventListener("click", runNetworkGui);
     return;
   }
-  if (kind === "iface") {
-    const iface = $("gui-iface").value;
-    const action = $("gui-iface-action").value;
-    const cidr = action === "clear" ? "" : $("gui-cidr").value.trim();
-    if (action === "addr" && !cidr) { toast("Введите адрес с маской", "warn"); return; }
-    const d = await api("/api/network", {method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({iface, cidr})});
-    toast(d.error || (cidr ? "Сохранено: " + iface + " = " + cidr : "Сброшено: " + iface), d.error ? "err" : "ok");
-    loadNet(); loadGui(); load();
-  } else if (kind === "service") {
-    const id = $("gui-module").value;
-    const action = $("gui-svc-action").value;
-    if (action === "plan") { plan(id); return; }
-    if (action === "apply") { await apply(id); loadGui(); return; }
-    await svc(id, action);
-    loadGui();
-  } else if (kind === "health") {
-    location.hash = "#health";
-    checkHealth();
-  } else if (kind === "terminal") {
-    termOpen();
+  if (item.a === "terminal") {
+    box.innerHTML = `<div class="kv">Инструмент<b class="mono">терминал</b></div>
+      ${item.hint ? `<p class="sub mono">${esc(item.hint)}</p>` : ""}
+      <div class="row"><button class="btn accent" type="button" id="gui-run">Открыть терминал</button></div>`;
+    $("gui-run").addEventListener("click", termOpen);
+    return;
   }
+  const mod = item.m;
+  box.innerHTML = `<div class="kv">Модуль ULIM<b class="mono">${esc(mod)}</b></div>
+    <label>Действие<select id="gui-module-action" class="field">
+      <option value="plan">Показать план</option>
+      ${allow ? '<option value="apply">Применить</option>' : ""}
+      <option value="start">Запустить службу</option>
+      <option value="restart">Перезапустить службу</option>
+      <option value="stop">Остановить службу</option>
+    </select></label>
+    <div class="row"><button class="btn accent" type="button" id="gui-run">Выполнить</button></div>
+    ${allow ? "" : '<p class="sub">Изменения доступны при запуске с --allow-apply.</p>'}`;
+  $("gui-run").addEventListener("click", async () => {
+    const action = $("gui-module-action").value;
+    if (action === "plan") { plan(mod); return; }
+    if (action === "apply") { await apply(mod); loadGui(); return; }
+    await svc(mod, action);
+    loadGui();
+  });
+}
+async function runNetworkGui() {
+  const iface = $("gui-iface").value;
+  const action = $("gui-iface-action").value;
+  const cidr = action === "clear" ? "" : $("gui-cidr").value.trim();
+  if (action === "addr" && !cidr) { toast("Введите адрес с маской", "warn"); return; }
+  const d = await api("/api/network", {method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({iface, cidr})});
+  toast(d.error || (cidr ? "Сохранено: " + iface + " = " + cidr : "Сброшено: " + iface), d.error ? "err" : "ok");
+  loadNet(); loadGui(); load();
+}
+async function runRemoteGui(machine, kind) {
+  if (kind === "copy") {
+    try { await navigator.clipboard.writeText(machine.host + ":" + machine.port); toast("Адрес скопирован", "ok"); }
+    catch (e) { toast("Браузер не дал доступ к буферу", "err"); }
+    return;
+  }
+  toast("Проверяю SSH " + machine.name + "…", "");
+  const d = await api("/api/machine/probe?name=" + encodeURIComponent(machine.id), null, 30000);
+  toast(d.error || ("SSH " + machine.name + ": " + (d.ok ? "OK" : "FAIL") + " · " + (d.detail || "")),
+    d.error || !d.ok ? "err" : "ok");
 }
 $("gui-refresh").addEventListener("click", loadGui);
 

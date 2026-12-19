@@ -1807,11 +1807,13 @@ function renderConfigTab(machine, content) {
   const d = guiState.status || {};
   const ifaces = d.interfaces || [];
   const overrides = (guiState.net && guiState.net.overrides) || {};
-  if (guiNode !== "global" && !ifaces.some((_i, idx) => guiNode === "if:" + idx)) guiNode = "global";
+  if (guiNode !== "global" && guiNode !== "autoconfig" && !ifaces.some((_i, idx) => guiNode === "if:" + idx)) guiNode = "global";
   content.innerHTML = `<div class="pt-body">
     <div class="pt-tree" role="tree">
       <div class="pt-tree-head">ГЛОБАЛЬНО</div>
       <button type="button" data-node="global" class="${guiNode === "global" ? "active" : ""}">Настройки узла</button>
+      <div class="pt-tree-head">АВТОМАТИЗАЦИЯ</div>
+      <button type="button" data-node="autoconfig" class="${guiNode === "autoconfig" ? "active" : ""}">Автонастройка по КОД</button>
       <div class="pt-tree-head">ИНТЕРФЕЙСЫ</div>
       ${ifaces.map((iface, idx) => `<button type="button" data-node="if:${idx}"
         class="${guiNode === "if:" + idx ? "active" : ""}">${esc(iface.name)}</button>`).join("")}
@@ -1823,6 +1825,16 @@ function renderConfigTab(machine, content) {
     renderConfigTab(machine, content);
   }));
   const props = $("pt-props");
+  if (guiNode === "autoconfig") {
+    props.innerHTML = `<div class="pt-group-title">Автонастройка по КОД</div>
+      <p class="sub">ULIM пройдёт по темам КОД 09.02.06 (модули 1–3) и соберёт сводный план изменений по всем модулям.
+      Ничего не применится само: каждый шаг запускается отдельно и с подтверждением.</p>
+      <div class="row"><button class="btn accent" type="button" id="pt-autoplan">Собрать сводный план</button>
+        <button class="btn" type="button" id="pt-autolist">Открыть задания КОД</button></div>`;
+    $("pt-autoplan").addEventListener("click", planAll);
+    $("pt-autolist").addEventListener("click", () => { guiTab = "exam"; renderGuiDetail(machine); });
+    return;
+  }
   if (guiNode === "global") {
     props.innerHTML = `<div class="pt-group-title">${esc(d.host || machine.name)}</div>
       <div class="pt-row"><span>Операционная система</span><span>${esc(d.os || machine.detail || "")}</span></div>
@@ -1873,22 +1885,16 @@ function renderServicesTab(content) {
       ${mods.map(m => `<option value="${esc(m.id)}">${esc(m.id)} · ${esc(m.state)}</option>`).join("")}
     </select></label>
     <label>Действие<select id="gui-svc-action" class="field">
-      <option value="plan">Показать план</option>
-      ${allow ? '<option value="apply">Применить</option>' : ""}
-      <option value="start">Запустить службу</option>
+      <option value="install">Установить</option>
+      <option value="start">Запустить</option>
+      <option value="reinstall">Переустановить</option>
       <option value="restart">Перезапустить службу</option>
-      <option value="stop">Остановить службу</option>
     </select></label>
     <div class="row"><button class="btn accent" type="button" id="gui-svc-run">Выполнить</button></div>
     ${allow ? "" : '<p class="sub">Изменения доступны при запуске с --allow-apply.</p>'}
   </div>`;
-  $("gui-svc-run").addEventListener("click", async () => {
-    const id = $("gui-module").value;
-    const action = $("gui-svc-action").value;
-    if (action === "plan") { plan(id); return; }
-    if (action === "apply") { await apply(id); renderGuiDetail(guiState.machines.find(m => m.id === "local")); return; }
-    await svc(id, action);
-  });
+  $("gui-svc-run").addEventListener("click", () =>
+    runModuleAction($("gui-module").value, $("gui-svc-action").value));
 }
 function renderExamTab(content) {
   content.innerHTML = `<div class="pt-props">
@@ -1955,21 +1961,30 @@ function renderTaskPanel() {
   const mod = item.m;
   box.innerHTML = `<div class="kv">Модуль ULIM<b class="mono">${esc(mod)}</b></div>
     <label>Действие<select id="gui-module-action" class="field">
-      <option value="plan">Показать план</option>
-      ${allow ? '<option value="apply">Применить</option>' : ""}
-      <option value="start">Запустить службу</option>
+      <option value="install">Установить</option>
+      <option value="start">Запустить</option>
+      <option value="reinstall">Переустановить</option>
       <option value="restart">Перезапустить службу</option>
-      <option value="stop">Остановить службу</option>
     </select></label>
     <div class="row"><button class="btn accent" type="button" id="gui-run">Выполнить</button></div>
     ${allow ? "" : '<p class="sub">Изменения доступны при запуске с --allow-apply.</p>'}`;
-  $("gui-run").addEventListener("click", async () => {
-    const action = $("gui-module-action").value;
-    if (action === "plan") { plan(mod); return; }
-    if (action === "apply") { await apply(mod); loadGui(); return; }
-    await svc(mod, action);
+  $("gui-run").addEventListener("click", () =>
+    runModuleAction(mod, $("gui-module-action").value));
+}
+async function runModuleAction(id, action) {
+  if (action === "install" || action === "reinstall") {
+    const mod = ((guiState.status || {}).modules || []).find(m => m.id === id);
+    if (action === "install" && mod && mod.installed) {
+      toast("Уже установлен; для повторной настройки выберите «Переустановить»", "warn");
+      return;
+    }
+    if (action === "reinstall" && !confirm("Переустановить " + id + "? Конфигурация будет применена заново.")) return;
+    await apply(id);
     loadGui();
-  });
+    return;
+  }
+  await svc(id, action === "start" ? "start" : "restart");
+  loadGui();
 }
 async function runNetworkGui() {
   const iface = $("gui-iface").value;

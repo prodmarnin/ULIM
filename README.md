@@ -9,7 +9,7 @@ Universal Linux Infrastructure Manager — система, которая исс
 «это сервер или шлюз» — он смотрит на фактические интерфейсы, адреса, маршруты,
 шлюзы, DNS, службы и порты, а затем предлагает настройки, объясняя их.
 
-Текущая версия — `0.5.1-DEMO`. Репозиторий:
+Текущая версия — `0.6.0`. Репозиторий:
 https://github.com/prodmarnin/ULIM,
 релизы с архивами: https://github.com/prodmarnin/ULIM/releases
 
@@ -322,7 +322,7 @@ python3 -m unittest discover -s tests -t .
 конфликты, выбор DHCP-диапазона, планы dnsmasq/wireguard/nginx/ufw, порядок
 зависимостей, бэкап/восстановление, транзакционный откат deployment, разбор
 DNS-пакетов, заданная сеть (`network_override`), веб-API (`ulim web`),
-совместимость с Python 3.8 и ALT Linux. Полный набор на Fedora: 261 тест,
+совместимость с Python 3.8 и ALT Linux. Полный набор на Fedora: 263 теста,
 все проходят.
 
 ```sh

@@ -58,6 +58,17 @@ class WebServerTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("ULIM", body)
 
+    def test_index_accessibility_shell(self):
+        from web.server import HTML
+
+        self.assertIn('class="skip-link"', HTML)
+        self.assertIn('aria-label="Поиск модулей"', HTML)
+        self.assertIn('role="progressbar"', HTML)
+        self.assertIn("[hidden] { display: none !important; }", HTML)
+        self.assertIn('class="term-tab-wrap', HTML)
+        self.assertIn("state.status.root", HTML)
+        self.assertNotIn("onclick=", HTML)
+
     def test_index_csp_nonce(self):
         request = urllib.request.Request(self.base + "/", headers={"Authorization": AUTH})
         with urllib.request.urlopen(request, timeout=5) as resp:

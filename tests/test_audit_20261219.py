@@ -505,6 +505,21 @@ class ModuleSecurityTest(unittest.TestCase):
         self.assertIn("dhcp-range=10.20.0.", files[0].content)
         self.assertNotIn("192.168.10.", files[0].content)
 
+    def test_dnsmasq_keeps_upstream_after_resolv_switch(self):
+        module = dnsmasq_mod.DnsmasqModule()
+        snapshot = make_snapshot(
+            interfaces={"eth0": lan_iface("eth0", "10.0.2.15")},
+            dns_servers=["127.0.0.1"],
+        )
+        topo = topology.TopologyEngine().build(snapshot)
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp) / "ulim-dnsmasq.conf"
+            conf.write_text("no-resolv\nserver=10.0.2.3\n", encoding="utf-8")
+            with mock.patch.object(dnsmasq_mod, "CONFIG", str(conf)):
+                plan = module.analyze(topology.TopologyView(topo, snapshot))
+        self.assertEqual(plan.settings["upstream_dns"], ["10.0.2.3"])
+        self.assertEqual(plan.settings["dhcp_start"][:7], "10.0.2.")
+
     def test_httpd_single_prepare_apply_layout(self):
         module = httpd_mod.HttpdModule()
         plan = ModulePlan("httpd", "HTTPD")

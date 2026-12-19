@@ -23,6 +23,34 @@ HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,15}$")
 
 
+def saved_upstream_dns() -> list[str]:
+    """Upstream-серверы из уже управляемого конфига dnsmasq.
+
+    После первого применения дистрибутив может переключить /etc/resolv.conf
+    на 127.0.0.1 (сам dnsmasq); тогда повторный план не должен терять
+    внешние DNS-серверы и создавать петлю.
+    """
+    try:
+        existing = Path(CONFIG).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    result: list[str] = []
+    for line in existing.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("server="):
+            continue
+        value = stripped.split("=", 1)[1].strip()
+        if not value or "/" in value:
+            continue
+        try:
+            ipaddress.ip_address(value)
+        except ValueError:
+            continue
+        if value not in result:
+            result.append(value)
+    return result
+
+
 def _validate_render_settings(s: dict, plan: ModulePlan) -> bool:
     def bad(message: str) -> bool:
         if message not in plan.warnings:
@@ -158,6 +186,13 @@ class DnsmasqModule(BaseModule):
 
         # upstream DNS
         upstream = view.upstream_dns()
+        if not upstream:
+            saved = saved_upstream_dns()
+            if saved:
+                upstream = saved
+                plan.notes.append(
+                    "Upstream DNS сохранён из существующего конфига: " + ", ".join(upstream)
+                )
         plan.settings["upstream_dns"] = upstream
         if not upstream:
             plan.warnings.append(

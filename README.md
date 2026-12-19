@@ -338,7 +338,7 @@ core/                        system, discovery, topology, engines, backup, logge
 modules/<id>/module.py       компоненты (dnsmasq, nginx, frr, wireguard, fail2ban, ufw, ...)
 ui/                          интерфейсы: curses TUI, текстовый (simple.py), вьюхи
 web/                         веб-интерфейс (stdlib http.server)
-assets/logo.svg              логотип ULIM (минималистичная собака)
+assets/logo.svg              логотип ULIM (собака на синей плитке)
 conf/                        примеры inventory/proxmox, network.json
 scripts/                     live-test.sh, test-matrix.sh
 tests/                       unittest

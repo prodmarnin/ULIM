@@ -69,6 +69,14 @@ class WebServerTest(unittest.TestCase):
         self.assertIn("state.status.root", HTML)
         self.assertNotIn("onclick=", HTML)
 
+    def test_index_dog_mark(self):
+        from web.server import HTML
+
+        self.assertIn('class="mark mark-mini"', HTML)
+        self.assertIn('stroke="#0c7fe9"', HTML)
+        self.assertIn('class="mark" aria-hidden="true"', HTML)
+        self.assertNotIn("M13 21c0-6.5", HTML)
+
     def test_index_csp_nonce(self):
         request = urllib.request.Request(self.base + "/", headers={"Authorization": AUTH})
         with urllib.request.urlopen(request, timeout=5) as resp:

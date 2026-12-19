@@ -59,7 +59,7 @@ HTML = r"""<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" id="theme-color" content="#f5f5f7">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='12' fill='%230071e3'/%3E%3Cpath d='M13 21c0-6.5 4.8-11.5 11-11.5S35 14.5 35 21v2.5c0 7.4-4.8 12.5-11 12.5s-11-5.1-11-12.5z' fill='none' stroke='white' stroke-width='3.4' stroke-linejoin='round'/%3E%3Cpath d='M14.5 14.5 L10.5 5.5 L21 10.5 Z' fill='white'/%3E%3Cpath d='M33.5 14.5 L37.5 5.5 L27 10.5 Z' fill='white'/%3E%3Ccircle cx='19.5' cy='23' r='1.9' fill='white'/%3E%3Ccircle cx='28.5' cy='23' r='1.9' fill='white'/%3E%3Cpath d='M24 29 l-2.4 -2.6 h4.8 z' fill='white'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0' stop-color='%233a9bff'/%3E%3Cstop offset='1' stop-color='%230071e3'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='48' height='48' rx='12' fill='url%28%23g%29'/%3E%3Cellipse cx='13' cy='24' rx='4.2' ry='10.4' transform='rotate%2817 13 24%29' fill='white'/%3E%3Cellipse cx='35' cy='24' rx='4.2' ry='10.4' transform='rotate%28-17 35 24%29' fill='white'/%3E%3Cellipse cx='24' cy='25.3' rx='11.4' ry='11.9' fill='white' stroke='%231282ec' stroke-width='1.5'/%3E%3Ccircle cx='19.2' cy='24.2' r='2' fill='%230c7fe9'/%3E%3Ccircle cx='28.8' cy='24.2' r='2' fill='%230c7fe9'/%3E%3Cpath d='M21.5 28.5c0-1.1 1.1-2 2.5-2s2.5.9 2.5 2c0 1.3-1.2 2.2-2.5 2.2s-2.5-.9-2.5-2.2z' fill='%230c7fe9'/%3E%3Cpath d='M24 30.5v1.5c0 1.2-1 2-2.4 2-1 0-1.8-.3-2.3-.9M24 32c0 1.2 1 2 2.4 2 1 0 1.8-.3 2.3-.9' fill='none' stroke='%230c7fe9' stroke-width='1.3' stroke-linecap='round'/%3E%3C/svg%3E">
 <script nonce="__CSP_NONCE__">
 (function () {
   var t = null;
@@ -270,8 +270,12 @@ a { color: var(--accent); text-underline-offset: 3px; }
 .chip-v { font-weight: 600; font-variant-numeric: tabular-nums; }
 .chip.is-warn { border-color: color-mix(in oklch, var(--warn-dot) 45%, var(--line)); background: var(--warn-tint); color: var(--warn); }
 .chip.is-warn .chip-k, .chip.is-warn .chip-v { color: inherit; }
-.brand-mini { display: none; align-items: center; gap: 6px; font-weight: 700; font-size: 14px; letter-spacing: .01em; }
-.brand-mini svg { color: var(--accent-fill); }
+.brand-mini { display: none; align-items: center; gap: 7px; font-weight: 700; font-size: 14px; letter-spacing: .01em; }
+.mark svg { display: block; }
+.mark-mini {
+  inline-size: 20px; block-size: 20px; border-radius: 6px;
+  box-shadow: 0 1px 1px rgba(0, 0, 0, .14), inset 0 1px 0 rgba(255, 255, 255, .25);
+}
 .nav-mobile { display: none; }
 
 .main { inline-size: 100%; max-inline-size: 1280px; margin-inline: auto; padding: 28px 32px 56px; }
@@ -761,13 +765,14 @@ pre {
   <aside class="sidebar">
     <div class="brand">
       <span class="mark" aria-hidden="true">
-        <svg width="20" height="20" viewBox="0 0 48 48" fill="none">
-          <path d="M13 21c0-6.5 4.8-11.5 11-11.5S35 14.5 35 21v2.5c0 7.4-4.8 12.5-11 12.5s-11-5.1-11-12.5z" stroke="currentColor" stroke-width="3.4" stroke-linejoin="round"/>
-          <path d="M14.5 14.5 L10.5 5.5 L21 10.5 Z" fill="currentColor"/>
-          <path d="M33.5 14.5 L37.5 5.5 L27 10.5 Z" fill="currentColor"/>
-          <circle cx="19.5" cy="23" r="1.9" fill="currentColor"/>
-          <circle cx="28.5" cy="23" r="1.9" fill="currentColor"/>
-          <path d="M24 29 l-2.4 -2.6 h4.8 z" fill="currentColor"/>
+        <svg width="30" height="30" viewBox="0 0 48 48" aria-hidden="true">
+          <ellipse cx="13" cy="24" rx="4.2" ry="10.4" transform="rotate(17 13 24)" fill="currentColor"/>
+          <ellipse cx="35" cy="24" rx="4.2" ry="10.4" transform="rotate(-17 35 24)" fill="currentColor"/>
+          <ellipse cx="24" cy="25.3" rx="11.4" ry="11.9" fill="currentColor" stroke="#1282ec" stroke-width="1.5"/>
+          <circle cx="19.2" cy="24.2" r="2" fill="#0c7fe9"/>
+          <circle cx="28.8" cy="24.2" r="2" fill="#0c7fe9"/>
+          <path d="M21.5 28.5c0-1.1 1.1-2 2.5-2s2.5.9 2.5 2c0 1.3-1.2 2.2-2.5 2.2s-2.5-.9-2.5-2.2z" fill="#0c7fe9"/>
+          <path d="M24 30.5v1.5c0 1.2-1 2-2.4 2-1 0-1.8-.3-2.3-.9M24 32c0 1.2 1 2 2.4 2 1 0 1.8-.3 2.3-.9" fill="none" stroke="#0c7fe9" stroke-width="1.3" stroke-linecap="round"/>
         </svg>
       </span>
       <span class="brand-text"><strong>ULIM</strong><small>Infrastructure Manager</small></span>
@@ -818,14 +823,17 @@ pre {
   <div class="content">
     <header class="topbar">
       <span class="brand-mini">
-        <svg width="16" height="16" viewBox="0 0 48 48" fill="none" aria-hidden="true">
-          <path d="M13 21c0-6.5 4.8-11.5 11-11.5S35 14.5 35 21v2.5c0 7.4-4.8 12.5-11 12.5s-11-5.1-11-12.5z" stroke="currentColor" stroke-width="3.4" stroke-linejoin="round"/>
-          <path d="M14.5 14.5 L10.5 5.5 L21 10.5 Z" fill="currentColor"/>
-          <path d="M33.5 14.5 L37.5 5.5 L27 10.5 Z" fill="currentColor"/>
-          <circle cx="19.5" cy="23" r="1.9" fill="currentColor"/>
-          <circle cx="28.5" cy="23" r="1.9" fill="currentColor"/>
-          <path d="M24 29 l-2.4 -2.6 h4.8 z" fill="currentColor"/>
-        </svg>
+        <span class="mark mark-mini" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true">
+            <ellipse cx="13" cy="24" rx="4.2" ry="10.4" transform="rotate(17 13 24)" fill="currentColor"/>
+            <ellipse cx="35" cy="24" rx="4.2" ry="10.4" transform="rotate(-17 35 24)" fill="currentColor"/>
+            <ellipse cx="24" cy="25.3" rx="11.4" ry="11.9" fill="currentColor" stroke="#1282ec" stroke-width="1.5"/>
+            <circle cx="19.2" cy="24.2" r="2" fill="#0c7fe9"/>
+            <circle cx="28.8" cy="24.2" r="2" fill="#0c7fe9"/>
+            <path d="M21.5 28.5c0-1.1 1.1-2 2.5-2s2.5.9 2.5 2c0 1.3-1.2 2.2-2.5 2.2s-2.5-.9-2.5-2.2z" fill="#0c7fe9"/>
+            <path d="M24 30.5v1.5c0 1.2-1 2-2.4 2-1 0-1.8-.3-2.3-.9M24 32c0 1.2 1 2 2.4 2 1 0 1.8-.3 2.3-.9" fill="none" stroke="#0c7fe9" stroke-width="1.3" stroke-linecap="round"/>
+          </svg>
+        </span>
         ULIM
       </span>
       <span class="crumbs"><span class="crumb-root">ULIM</span><span class="crumb-sep" aria-hidden="true">/</span><b id="section-title">Обзор</b></span>

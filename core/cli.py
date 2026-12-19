@@ -876,7 +876,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tls-cert", default="", help="TLS-сертификат (PEM) для HTTPS")
     p.add_argument("--tls-key", default="", help="TLS-ключ (PEM) для HTTPS")
     p.add_argument("--allow-apply", action="store_true",
-                   help="разрешить применение модулей (нужен root) и терминал из веба")
+                   help="разрешить терминал из веба (shell от имени пользователя)")
     p.set_defaults(func=cmd_web)
 
     p = sub.add_parser("tui", help="полноэкранный интерфейс")

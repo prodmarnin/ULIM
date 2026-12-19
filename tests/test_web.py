@@ -104,9 +104,11 @@ class WebServerTest(unittest.TestCase):
     def test_unknown_path_404(self):
         self.assertEqual(self._request("/nope", auth=AUTH)[0], 404)
 
-    def test_service_forbidden_without_flag(self):
-        code, _body = self._request("/api/service/nginx/restart", auth=AUTH, method="POST")
+    def test_service_requires_root(self):
+        # --allow-apply для служб больше не требуется: отказ только по root
+        code, body = self._post_json("/api/service/nginx/restart", {})
         self.assertEqual(code, 403)
+        self.assertIn("root", body.get("error", ""))
 
     def test_network_api(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -125,9 +127,10 @@ class WebServerTest(unittest.TestCase):
                     data = json.loads(resp.read())
                 self.assertEqual(data["overrides"], {"eth0": "10.0.0.1/24"})
 
-    def test_apply_forbidden_without_flag(self):
-        code, _body = self._request("/api/apply/nginx", auth=AUTH, method="POST")
+    def test_apply_requires_root(self):
+        code, body = self._post_json("/api/apply/nginx", {})
         self.assertEqual(code, 403)
+        self.assertIn("root", body.get("error", ""))
 
     def _post_json(self, path: str, payload: dict):
         request = urllib.request.Request(

@@ -1879,7 +1879,6 @@ async function guiSetNetwork(iface, cidr) {
 function renderServicesTab(content) {
   const d = guiState.status || {};
   const mods = d.modules || [];
-  const allow = !!d.allow_apply;
   content.innerHTML = `<div class="pt-props">
     <label>Модуль<select id="gui-module" class="field">
       ${mods.map(m => `<option value="${esc(m.id)}">${esc(m.id)} · ${esc(m.state)}</option>`).join("")}
@@ -1891,7 +1890,6 @@ function renderServicesTab(content) {
       <option value="restart">Перезапустить службу</option>
     </select></label>
     <div class="row"><button class="btn accent" type="button" id="gui-svc-run">Выполнить</button></div>
-    ${allow ? "" : '<p class="sub">Изменения доступны при запуске с --allow-apply.</p>'}
   </div>`;
   $("gui-svc-run").addEventListener("click", () =>
     runModuleAction($("gui-module").value, $("gui-svc-action").value));
@@ -1931,7 +1929,6 @@ function renderTaskPanel() {
   const item = currentTask();
   const box = $("gui-task-panel");
   if (!item) { box.innerHTML = ""; return; }
-  const allow = !!(guiState.status && guiState.status.allow_apply);
   if (item.a === "network") {
     const ifaces = (guiState.status && guiState.status.interfaces) || [];
     const overrides = (guiState.net && guiState.net.overrides) || {};
@@ -1966,8 +1963,7 @@ function renderTaskPanel() {
       <option value="reinstall">Переустановить</option>
       <option value="restart">Перезапустить службу</option>
     </select></label>
-    <div class="row"><button class="btn accent" type="button" id="gui-run">Выполнить</button></div>
-    ${allow ? "" : '<p class="sub">Изменения доступны при запуске с --allow-apply.</p>'}`;
+    <div class="row"><button class="btn accent" type="button" id="gui-run">Выполнить</button></div>`;
   $("gui-run").addEventListener("click", () =>
     runModuleAction(mod, $("gui-module-action").value));
 }
@@ -2773,13 +2769,9 @@ class Handler(BaseHTTPRequestHandler):
             if not self._csrf_ok():
                 return self._csrf_error()
         elif path.startswith("/api/apply/"):
-            if not self.allow_apply:
-                return self._json({"error": "применение из веба запрещено: запустите с --allow-apply"}, 403)
             if not self._csrf_ok():
                 return self._csrf_error()
         elif path.startswith("/api/service/"):
-            if not self.allow_apply:
-                return self._json({"error": "управление службами из веба запрещено: запустите с --allow-apply"}, 403)
             if not self._csrf_ok():
                 return self._csrf_error()
         elif path.startswith("/api/terminal/"):
@@ -2807,14 +2799,14 @@ class Handler(BaseHTTPRequestHandler):
                               error_code=400)
         if path.startswith("/api/apply/"):
             module_id = unquote(path.rsplit("/", 1)[-1])
-            return self._safe(lambda: apply_module(module_id))
+            return self._safe(lambda: apply_module(module_id), error_code=403)
         if path.startswith("/api/service/"):
             rest = path[len("/api/service/"):]
             parts = rest.split("/")
             if len(parts) != 2 or not parts[0] or not parts[1]:
                 return self._json({"error": "формат: /api/service/<модуль>/<действие>"}, 400)
             module_id, action = unquote(parts[0]), unquote(parts[1])
-            return self._safe(lambda: service_action(module_id, action), error_code=400)
+            return self._safe(lambda: service_action(module_id, action), error_code=403)
         if path == "/api/terminal/start":
             return self._safe(terminal_start)
         if path == "/api/terminal/input":

@@ -426,7 +426,7 @@ pre {
 }
 
 /* ---- GUI-настройка ---------------------------------------------- */
-.gui-shell { display: grid; grid-template-columns: minmax(0, 1fr) 330px; gap: 14px; align-items: start; }
+.gui-shell { display: grid; grid-template-columns: minmax(0, 1fr) 430px; gap: 14px; align-items: start; }
 .gui-wrap { overflow: auto; max-height: 600px; padding: 6px 0; }
 .gui-wrap svg { display: block; }
 .gui-machine rect { fill: var(--surface); stroke: var(--line-strong); stroke-width: 1; cursor: pointer; transition: fill .13s, stroke .13s; }
@@ -456,7 +456,7 @@ pre {
 }
 .pt-tab:hover { color: var(--ink); }
 .pt-tab.active { color: var(--ink); border-bottom-color: var(--accent); font-weight: 560; }
-.pt-body { display: grid; grid-template-columns: 172px minmax(0, 1fr); min-height: 320px; }
+.pt-body { display: grid; grid-template-columns: 150px minmax(0, 1fr); min-height: 320px; }
 .pt-tree {
   border-right: 1px solid var(--line); padding: 10px 8px; display: grid; gap: 2px;
   align-content: start; background: var(--surface-2);
@@ -468,10 +468,12 @@ pre {
 }
 .pt-tree button:hover { background: var(--surface); color: var(--ink); }
 .pt-tree button.active { background: var(--accent-tint); color: var(--accent); font-weight: 560; }
-.pt-props { padding: 14px 16px; display: grid; gap: 10px; align-content: start; overflow-wrap: anywhere; }
+.pt-props { padding: 14px 16px; display: grid; gap: 10px; align-content: start; overflow-wrap: break-word; }
 .pt-group-title { font: 600 13px var(--sans); padding-bottom: 6px; border-bottom: 1px solid var(--line); margin-bottom: 2px; }
-.pt-row { display: flex; justify-content: space-between; gap: 10px; font-size: 12.5px; color: var(--muted); padding: 3px 0; align-items: center; }
-.pt-row b, .pt-row .mono { color: var(--ink); }
+.pt-row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 10px; font-size: 12.5px; color: var(--muted); padding: 3px 0; align-items: center; }
+.pt-row > span:first-child { flex: 0 1 auto; }
+.pt-row > span:last-child, .pt-row > b { flex: 0 0 auto; margin-left: auto; text-align: right; color: var(--ink); }
+.pt-row .mono { white-space: nowrap; }
 .pt-fieldset { border: 1px solid var(--line); border-radius: 7px; padding: 10px 12px; margin: 4px 0 0; display: grid; gap: 8px; }
 .pt-fieldset legend { font-size: 11.5px; color: var(--muted); padding: 0 5px; }
 .pt-fieldset label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }

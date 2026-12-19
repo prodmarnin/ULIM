@@ -22,6 +22,11 @@ ZONE_CONF = "/etc/named/ulim-zone.conf"
 ZONE_FILE = "/var/named/ulim.zone.db"
 REV_FILE = "/var/named/ulim.zone.rev"
 HEADER = "# Управляется ULIM (linux-infra-manager). Не редактировать вручную.\n"
+DNS_NAME_RE = re.compile(r"^[A-Za-z0-9_*](?:[A-Za-z0-9._*-]{0,252}[A-Za-z0-9_*-])?$")
+
+
+def valid_dns_name(value: str) -> bool:
+    return bool(value) and bool(DNS_NAME_RE.match(value)) and ".." not in value
 
 
 def named_layout() -> dict[str, str]:
@@ -72,7 +77,7 @@ def parse_records(text: str) -> list[tuple[str, str]]:
             continue
         name, _, address = chunk.partition(":")
         name, address = name.strip(), address.strip()
-        if not name:
+        if not name or not valid_dns_name(name):
             continue
         try:
             ipaddress.ip_address(address)
@@ -222,35 +227,52 @@ class BindModule(BaseModule):
         s = plan.settings
         if "zone" not in s:
             return []
+        zone = str(s.get("zone") or "")
+        hostname = str(s.get("hostname") or "")
+        address = str(s.get("address") or "")
+        reverse = str(s.get("reverse") or "")
+        if (not valid_dns_name(zone) or not valid_dns_name(hostname)
+                or (reverse and not valid_dns_name(reverse))):
+            warning = "Недопустимые доменные имена в конфиге BIND: файлы не формируются"
+            if warning not in plan.warnings:
+                plan.warnings.append(warning)
+            return []
+        try:
+            ipaddress.ip_address(address)
+        except ValueError:
+            warning = f"Недопустимый адрес BIND {address!r}"
+            if warning not in plan.warnings:
+                plan.warnings.append(warning)
+            return []
         serial = int(datetime.datetime.now().strftime("%Y%m%d%H"))
         network = ipaddress.ip_network(s["subnet"], strict=False)
         files = [
             FileChange(
                 path=self.host(self.zone_conf),
-                content=HEADER + f'''zone "{s['zone']}" {{
+                content=HEADER + f'''zone "{zone}" {{
     type primary;
     file "{self.zone_file}";
     allow-update {{ none; }};
 }};
-''' + (f'''zone "{s['reverse']}" {{
+''' + (f'''zone "{reverse}" {{
     type primary;
     file "{self.rev_file}";
     allow-update {{ none; }};
 }};
-''' if s.get("reverse") else ""),
+''' if reverse else ""),
                 reason="фрагмент зон BIND",
             ),
             FileChange(
                 path=self.host(self.zone_file),
-                content=zone_records(s["zone"], s["hostname"], s["address"], serial,
+                content=zone_records(zone, hostname, address, serial,
                                      parse_records(s.get("records", ""))),
                 reason="прямая зона",
             ),
         ]
-        if s.get("reverse"):
+        if reverse:
             files.append(FileChange(
                 path=self.host(self.rev_file),
-                content=reverse_records(network, s["hostname"], s["address"], serial,
+                content=reverse_records(network, hostname, address, serial,
                                         parse_records(s.get("records", ""))),
                 reason="обратная зона",
             ))

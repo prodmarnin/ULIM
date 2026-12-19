@@ -59,6 +59,10 @@ def validate_package_names(names: list[str]) -> str:
     return ""
 
 
+def valid_package_name(name: str) -> bool:
+    return validate_package_names([name]) == ""
+
+
 MANAGERS: tuple[PackageManager, ...] = (
     PackageManager(
         "apt", "apt-get", ("apt-get", "install", "-y"), ("apt-get", "update"),
@@ -180,6 +184,8 @@ def _query_binaries(manager: PackageManager | None) -> list[list[str]]:
 
 def is_installed(name: str, manager: PackageManager | None = None) -> bool:
     """Установлен ли пакет (по первой доступной базе пакетов)."""
+    if not valid_package_name(name):
+        return False
     for query in _query_binaries(manager or detect_manager()):
         if _run([*query, name], timeout=15).returncode == 0:
             return True
@@ -188,6 +194,8 @@ def is_installed(name: str, manager: PackageManager | None = None) -> bool:
 
 def installed_version(name: str, manager: PackageManager | None = None) -> str:
     """Версия установленного пакета, если удалось узнать."""
+    if not valid_package_name(name):
+        return ""
     if _which("rpm"):
         out = _run(["rpm", "-q", "--qf", "%{VERSION}", name], timeout=15)
         if out.returncode == 0 and out.stdout.strip():
@@ -298,7 +306,10 @@ def install_file(path: str | Path, *, dry_run: bool = False, manager: PackageMan
     if suffix == ".deb" and _which("dpkg-deb"):
         out = _run(["dpkg-deb", "-f", str(file), "Package"], timeout=15)
         if out.returncode == 0:
-            deb_package = out.stdout.strip()
+            candidate_pkg = out.stdout.strip()
+            # Поле Package из недоверенного .deb не должно стать опцией apt/rpm.
+            if valid_package_name(candidate_pkg):
+                deb_package = candidate_pkg
 
     # (команда, имя пакета для проверки после выполнения; "" — верить коду 0)
     candidates: list[tuple[list[str], str]] = []

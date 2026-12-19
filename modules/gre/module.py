@@ -9,11 +9,19 @@ ulim-tunnel.service (ip tunnel add + link up + адрес).
 from __future__ import annotations
 
 import ipaddress
+import re
 
 from modules.base import BaseModule, CheckResult, FileChange, ModulePlan
 
 HEADER = "# Управляется ULIM (linux-infra-manager). Не редактировать вручную.\n"
 MODES = {"gre": "gre", "ipip": "ipip", "ip-in-ip": "ipip", "ipip6": "ipip"}
+IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,15}$")
+
+
+def valid_iface(name: str) -> bool:
+    if not name or name in (".", "..") or name.startswith("-"):
+        return False
+    return bool(IFACE_RE.match(name))
 
 
 class GreModule(BaseModule):
@@ -47,6 +55,14 @@ class GreModule(BaseModule):
     def render(self, plan: ModulePlan) -> list[FileChange]:
         v = self._values(plan)
         if not (v["local"] and v["remote"] and v["address"]):
+            return []
+        if not valid_iface(v["name"]):
+            warning = (
+                f"Некорректное имя туннеля {v['name']!r}: допустимы только "
+                "[A-Za-z0-9_.:-], до 15 символов"
+            )
+            if warning not in plan.warnings:
+                plan.warnings.append(warning)
             return []
         try:
             ipaddress.ip_address(v["local"])
@@ -103,7 +119,7 @@ WantedBy=multi-user.target
         if plan is None:
             return []
         v = self._values(plan)
-        if not v["name"]:
+        if not valid_iface(v["name"]):
             return []
         results: list[CheckResult] = []
         out = self.run(["ip", "-d", "link", "show", v["name"]])
@@ -114,7 +130,10 @@ WantedBy=multi-user.target
             results.append(CheckResult(f"режим {v['mode']}", v["mode"] in text.splitlines()[0] if text else False,
                                        "mode " + v["mode"]))
         if v["address"]:
-            addr = ipaddress.ip_interface(v["address"]).ip
+            try:
+                addr = ipaddress.ip_interface(v["address"]).ip
+            except ValueError:
+                return results
             addr_out = self.run(["ip", "-4", "addr", "show", "dev", v["name"]])
             results.append(CheckResult(f"адрес {addr} на {v['name']}", str(addr) in addr_out.stdout,
                                        str(addr)))

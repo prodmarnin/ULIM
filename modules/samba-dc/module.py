@@ -83,14 +83,24 @@ class SambaDcModule(BaseModule):
         password = str(plan.settings.get("admin_password", "") or "")
         if not password:
             return []
-        realm = plan.settings.get("realm", "")
-        short = plan.settings.get("domain", "")
+        realm = str(plan.settings.get("realm", "") or "").strip()
+        short = str(plan.settings.get("domain", "") or "").strip()
+        import re
+        if (not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", realm)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,14}", short)
+                or any(ch in password for ch in ("\n", "\r", "\x00"))):
+            warning = "Недопустимые realm/domain/пароль samba-dc: provision не выполняется"
+            if warning not in plan.warnings:
+                plan.warnings.append(warning)
+            return []
         tool = self.tool("samba-tool") or self.tool("samba-tool-plus") or "samba-tool"
         commands: list[CommandAction] = []
         conf = Path(CONFIG)
         if Path("/var/lib/samba/private/sam.ldb").exists():
             # домен уже создан: повторный provision разрушил бы его
-            plan.notes.append("Домен уже существует (sam.ldb): provision пропущен")
+            note = "Домен уже существует (sam.ldb): provision пропущен"
+            if note not in plan.notes:
+                plan.notes.append(note)
             return []
         if conf.is_file() and conf.stat().st_size > 0:
             # provision не перезаписывает чужой smb.conf (server role=auto),
@@ -142,6 +152,8 @@ class SambaDcModule(BaseModule):
         tool = self.tool("samba-tool") or self.tool("samba-tool-plus")
         if tool:
             out = self.run([tool, "domain", "level", "show"], timeout=20)
+            detail = (out.stdout or out.stderr).strip()
+            first = detail.splitlines()[0] if detail else ""
             results.append(CheckResult("samba-tool domain level show", out.returncode == 0,
-                                       (out.stdout + out.stderr).strip().splitlines()[0] if (out.stdout + out.stderr) else ""))
+                                       first))
         return results

@@ -19,7 +19,7 @@ from pathlib import Path
 log = logging.getLogger("ulim.cmd")
 
 # аргументы, значение которых нельзя писать в лог
-_SECRET_MARKS = ("password", "passwd", "secret", "token", "privatekey", "adminpass")
+_SECRET_MARKS = ("password", "passwd", "secret", "token", "privatekey", "private", "adminpass")
 
 
 def _redact(args: list[str] | tuple[str, ...]) -> list[str]:
@@ -36,14 +36,17 @@ def _redact(args: list[str] | tuple[str, ...]) -> list[str]:
             result.append("***")
             hide_next = False
             continue
-        name, sep, _value = arg.partition("=")
-        if any(mark in name.lower() for mark in _SECRET_MARKS):
-            if sep:
-                result.append(f"{name}=***")
-            else:
-                result.append(arg)
-                hide_next = True
-            continue
+        # Метка секрета имеет значение только в имени опции (начинается с '-'),
+        # а не в произвольном позиционном значении.
+        if isinstance(arg, str) and arg.startswith("-"):
+            name, sep, _value = arg.partition("=")
+            if any(mark in name.lower() for mark in _SECRET_MARKS):
+                if sep:
+                    result.append(f"{name}=***")
+                else:
+                    result.append(arg)
+                    hide_next = True
+                continue
         result.append(arg)
     return result
 
@@ -169,6 +172,7 @@ def run(
     check: bool = False,
     input_text: str | None = None,
     env: dict[str, str] | None = None,
+    start_new_session: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Выполнить команду и вернуть результат (текстом).
 
@@ -186,6 +190,7 @@ def run(
             check=check,
             input=input_text,
             env={**os.environ, **(env or {})},
+            start_new_session=start_new_session,
         )
     except FileNotFoundError:
         return subprocess.CompletedProcess(list(args), 127, "", f"не найдено: {args[0]}")

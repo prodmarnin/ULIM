@@ -33,15 +33,26 @@ class StateStore:
 
     def load(self) -> "StateStore":
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            raw = self.path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            self.data = {"components": {}}
+            return self
+        except (OSError, UnicodeDecodeError) as exc:
+            log.warning("файл состояния %s не прочитан: %s", self.path, exc)
+            self.data = {"components": {}}
+            return self
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
             data = {}
         if not isinstance(data, dict):
             # чужой/битый формат: не падаем на setdefault, начинаем с чистого
             log.warning("файл состояния %s не словарь: начинаем с пустого", self.path)
             data = {}
         components = data.get("components")
-        if not isinstance(components, dict):
+        if components is None:
+            data["components"] = {}
+        elif not isinstance(components, dict):
             log.warning("раздел components в %s повреждён: начинаем с пустого", self.path)
             data["components"] = {}
         else:

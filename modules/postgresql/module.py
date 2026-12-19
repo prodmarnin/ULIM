@@ -59,21 +59,24 @@ class PostgresqlModule(BaseModule):
 
     def prepare_apply(self, plan: ModulePlan) -> list[FileChange]:
         # каталог данных появляется только после установки пакета:
-        # проверку и initdb переносим из analyze сюда.
+        # команды analyze могли устареть/задублироваться — пересобираем заново.
+        plan.commands.clear()
         data = Path("/var/lib/pgsql/data")
         if not (data / "PG_VERSION").exists():
             if Path("/etc/init.d/postgresql").exists():
-                # init-скрипт ALT спрашивает пароль суперпользователя (нужен
-                # терминал) и требует пустой каталог: делаем то же явно и
-                # неинтерактивно. Каталог без PG_VERSION - не кластер.
+                # Каталог без PG_VERSION — не кластер, но удаление содержимого
+                # разрушительно: делаем его без shell и предупреждаем явно.
+                warning = f"Каталог {data} без PG_VERSION будет очищен для initdb"
+                if warning not in plan.warnings:
+                    plan.warnings.append(warning)
                 plan.commands.append(CommandAction(
                     "очистить неинициализированный каталог данных",
-                    ["sh", "-c", f"[ -f {data}/PG_VERSION ] || find {data} -mindepth 1 -delete"],
+                    ["find", str(data), "-mindepth", "1", "-delete"],
                 ))
                 plan.commands.append(CommandAction(
                     "инициализация кластера PostgreSQL",
                     ["su", "postgres", "-s", "/bin/sh", "-c",
-                     f"initdb -D {data} --auth-local=trust --auth-host=md5"],
+                     f"initdb -D {data} --auth-local=trust --auth-host=scram-sha-256"],
                 ))
             elif self.tool("postgresql-setup"):
                 plan.commands.append(CommandAction(

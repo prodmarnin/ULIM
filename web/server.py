@@ -4,8 +4,8 @@
   * по умолчанию 127.0.0.1:9090 и Basic-аутентификация (admin / пароль);
   * пароль: --password, ULIM_WEB_PASSWORD или ~/.config/ulim/web.pass
     (создаётся случайным, файл 0600);
-  * применение модулей из веба запрещено, пока не передан --allow-apply
-    (и требует root);
+  * применение модулей и управление службами требуют root и CSRF;
+  * терминал из веба разрешён только явным флагом --allow-apply;
   * никаких shell-команд из запросов: только внутренние функции ULIM.
 """
 from __future__ import annotations
@@ -20,7 +20,9 @@ import pty
 import re
 import secrets
 import signal
+import socket
 import ssl
+import stat
 import subprocess
 import threading
 import time
@@ -852,12 +854,13 @@ function toast(text, kind) {
 
 async function api(path, options, timeoutMs) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs || 20000);
+  const limit = timeoutMs || 20000;
+  const timer = setTimeout(() => controller.abort(), limit);
   let r;
   try {
     r = await fetch(path, Object.assign({signal: controller.signal}, options || {}));
   } catch (exc) {
-    return {error: exc.name === "AbortError" ? "таймаут запроса (20 с)" : "нет связи с сервером"};
+    return {error: exc.name === "AbortError" ? "таймаут запроса (" + Math.round(limit / 1000) + " с)" : "нет связи с сервером"};
   } finally {
     clearTimeout(timer);
   }
@@ -1009,7 +1012,6 @@ document.querySelectorAll(".segmented button").forEach(btn => {
     renderModules();
   });
 });
-$("module-search").addEventListener("input", ev => { state.query = ev.target.value; renderModules(); });
 /* ---- заданная сеть ---------------------------------------------- */
 async function setNet() {
   const d = await api("/api/network", {method: "POST", headers: {"Content-Type": "application/json"},
@@ -1353,9 +1355,9 @@ async function plan(id) {
   const d = await api("/api/plan/" + encodeURIComponent(id));
   if (d.error) { $("plan").textContent = d.error; return; }
   $("plan").textContent = formatPlans(d.plans);
-  const allowed = !!(state.status && state.status.allow_apply);
-  $("plan-apply").disabled = !allowed;
-  $("plan-apply").title = allowed ? "" : "нужен запуск с --allow-apply";
+  const isRoot = !!(state.status && state.status.root);
+  $("plan-apply").disabled = !isRoot;
+  $("plan-apply").title = isRoot ? "" : "нужен root: запустите веб-панель через sudo";
 }
 async function planAll() {
   openPlan("все модули");
@@ -2028,13 +2030,26 @@ def load_password(explicit: str = "") -> str:
     env = os.environ.get("ULIM_WEB_PASSWORD")
     if env:
         return env
-    if PASSWORD_FILE.is_file():
+    stored = ""
+    try:
+        st = os.lstat(str(PASSWORD_FILE))
+    except OSError:
+        st = None
+    if st is not None and stat.S_ISREG(st.st_mode):
+        # Не читаем через symlink и не оставляем файл с широкими правами.
+        if st.st_mode & 0o077:
+            try:
+                os.chmod(str(PASSWORD_FILE), 0o600)
+            except OSError:
+                pass
         try:
-            stored = PASSWORD_FILE.read_text(encoding="utf-8").strip()
+            fd = os.open(str(PASSWORD_FILE), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                stored = handle.read().strip()
         except (OSError, UnicodeError):
             stored = ""
-        if stored:
-            return stored
+    if stored:
+        return stored
     password = secrets.token_urlsafe(12)
     # Создаём файл с 0600 сразу (без окна с правами umask) и атомарно
     # подменяем: временный файл + os.replace.
@@ -2059,6 +2074,7 @@ def status_payload() -> dict:
     """Данные панели: узел, интерфейсы, модули (из реального обнаружения)."""
     from core import __version__
     from core.context import load_context
+    from core.system import is_root
 
     snapshot, topology, modules, _view = load_context()
     module_rows = []
@@ -2075,6 +2091,7 @@ def status_payload() -> dict:
         })
     return {
         "version": __version__,
+        "root": is_root(),
         "host": snapshot.system.hostname,
         "os": snapshot.system.label,
         "gateways": snapshot.gateways(),
@@ -2189,9 +2206,27 @@ def log_action(action: str, target: str, ok: bool, detail: str = "") -> None:
              "target": target[:100], "ok": bool(ok), "detail": detail[:300]}
     try:
         with ACTION_LOCK:
-            ACTION_LOG.parent.mkdir(parents=True, exist_ok=True)
-            with ACTION_LOG.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            ACTION_LOG.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            try:
+                os.chmod(str(ACTION_LOG.parent), 0o700)
+            except OSError:
+                pass
+            flags = (os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                     | getattr(os, "O_NOFOLLOW", 0))
+            fd = os.open(str(ACTION_LOG), flags, 0o600)
+            try:
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
+                with os.fdopen(fd, "a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            except Exception:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
     except OSError:
         pass  # журнал вспомогательный: ошибка записи не ломает действие
 
@@ -2201,7 +2236,17 @@ def actions_payload(limit: int = 50) -> dict:
     entries = []
     try:
         with ACTION_LOCK:
-            lines = ACTION_LOG.read_text(encoding="utf-8", errors="replace").splitlines()
+            # Читаем только хвост файла, чтобы журнал не разрастался в память.
+            raw = b""
+            try:
+                with ACTION_LOG.open("rb") as handle:
+                    handle.seek(0, os.SEEK_END)
+                    size = handle.tell()
+                    handle.seek(max(0, size - 256 * 1024))
+                    raw = handle.read()
+            except OSError:
+                raw = b""
+        lines = raw.decode("utf-8", "replace").splitlines()
         for line in lines[-max(1, min(limit, 200)):]:
             try:
                 item = json.loads(line)
@@ -2365,7 +2410,7 @@ def health_payload() -> dict:
 
 
 def service_action(module_id: str, action: str) -> dict:
-    """start/stop/restart службы модуля (только при --allow-apply и root)."""
+    """start/stop/restart службы модуля (требует root)."""
     from core.context import load_context
     from core.system import is_root, run
 
@@ -2386,7 +2431,7 @@ def service_action(module_id: str, action: str) -> dict:
 
 
 def apply_module(module_id: str) -> dict:
-    """Применить модуль (только при --allow-apply и root)."""
+    """Применить модуль (требует root)."""
     from core.backup import BackupManager
     from core.configuration_engine import ConfigurationEngine
     from core.context import load_context
@@ -2402,7 +2447,8 @@ def apply_module(module_id: str) -> dict:
         if modules.get(module_id) is None:
             return {"ok": False, "error": f"модуль {module_id!r} не найден"}
         changesets = ConfigurationEngine(modules, view).build([module_id])
-        engine = DeploymentEngine(BackupManager(), ValidationEngine(), StateStore().load())
+        engine = DeploymentEngine(BackupManager(), ValidationEngine(), StateStore().load(),
+                                  dry_run=False)
         result = engine.apply(changesets, confirm=lambda _text: True)
     log_action("apply", module_id, result.ok,
                ("откат; " if result.rolled_back else "") + "; ".join(result.messages)[:300])
@@ -2434,8 +2480,12 @@ class TerminalSession:
         self.buffer = bytearray()
         self.total = 0
         self.eof = False
+        self._closed = False
         self.master, slave = pty.openpty()
         env = dict(os.environ)
+        # Не отдаём интерактивному shell секреты самого веб-процесса.
+        for secret_name in ("ULIM_WEB_PASSWORD", "SSHPASS", "ULIM_PROXMOX_TOKEN_SECRET"):
+            env.pop(secret_name, None)
         env.update({"TERM": "dumb", "PS1": "\\w $ ", "PROMPT_COMMAND": ""})
         self.proc = subprocess.Popen(
             [TERMINAL_SHELL, "--noprofile", "--norc", "--noediting", "-i"],
@@ -2465,6 +2515,8 @@ class TerminalSession:
 
     def write(self, data: str) -> None:
         self.used = time.time()
+        if self._closed:
+            return
         try:
             os.write(self.master, data.encode("utf-8"))
         except OSError:
@@ -2486,12 +2538,30 @@ class TerminalSession:
             }
 
     def close(self) -> None:
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        pid = self.proc.pid
         try:
-            os.killpg(self.proc.pid, signal.SIGTERM)
+            os.killpg(pid, signal.SIGTERM)
         except OSError:
             try:
                 self.proc.terminate()
             except OSError:
+                pass
+        try:
+            self.proc.wait(timeout=1.0)
+        except Exception:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    self.proc.kill()
+                except OSError:
+                    pass
+            try:
+                self.proc.wait(timeout=1.0)
+            except Exception:
                 pass
         try:
             os.close(self.master)
@@ -2562,11 +2632,32 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "ULIM-Web"
     password: str = ""
     allow_apply: bool = False
+    # None — ограничение Host не задано (сервер слушает сеть);
+    # иначе разрешены только перечисленные имена (защита от DNS rebinding).
+    allowed_hosts: set[str] | None = None
+    timeout = 30
 
     # -- служебное ----------------------------------------------------
     def log_message(self, fmt: str, *args) -> None:  # тише в консоли
         if os.environ.get("ULIM_WEB_DEBUG"):
             super().log_message(fmt, *args)
+
+    def _host_ok(self) -> bool:
+        allowed = getattr(self, "allowed_hosts", None)
+        if allowed is None:
+            return True
+        host = self.headers.get("Host", "").strip()
+        if not host:
+            return False
+        try:
+            parsed = urlparse("http://" + host)
+        except ValueError:
+            return False
+        if (parsed.username or parsed.password or parsed.path not in ("", "/")
+                or parsed.params or parsed.query or parsed.fragment):
+            return False
+        name = (parsed.hostname or "").rstrip(".").lower()
+        return name in allowed
 
     def _auth_ok(self) -> bool:
         header = self.headers.get("Authorization", "")
@@ -2614,6 +2705,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _check_auth(self) -> bool:
         """True, если запрос можно обрабатывать; иначе ответ уже отправлен."""
+        if not self._host_ok():
+            self._json({"error": "недопустимый заголовок Host"}, 403)
+            return False
         auth_state = self._auth_state()
         if auth_state == "ok":
             return True
@@ -2817,6 +2911,18 @@ class Handler(BaseHTTPRequestHandler):
         return self._json({"error": "not found"}, 404)
 
 
+def _allowed_hosts_for(host: str) -> set[str] | None:
+    """Для loopback-сервера разрешаем только локальные имена (анти-rebinding)."""
+    value = (host or "").strip().lower()
+    if value in ("127.0.0.1", "localhost", "::1") or value.startswith("127."):
+        allowed = {"127.0.0.1", "localhost", "::1"}
+        for name in (socket.gethostname(), socket.getfqdn()):
+            if name:
+                allowed.add(name.strip().rstrip(".").lower())
+        return allowed
+    return None
+
+
 def start_background(host: str = "127.0.0.1", port: int = 9090, *,
                      allow_apply: bool = False, password: str = "") -> ThreadingHTTPServer:
     """Запустить веб-интерфейс в фоновом потоке (для TUI).
@@ -2825,6 +2931,7 @@ def start_background(host: str = "127.0.0.1", port: int = 9090, *,
     """
     Handler.password = load_password(password)
     Handler.allow_apply = allow_apply
+    Handler.allowed_hosts = _allowed_hosts_for(host)
     server = ThreadingHTTPServer((host, port), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True,
                               name="ulim-web")
@@ -2846,6 +2953,7 @@ def serve(host: str = "127.0.0.1", port: int = 9090, *,
     """Запустить веб-интерфейс. Возвращает код выхода."""
     Handler.password = load_password(password)
     Handler.allow_apply = allow_apply
+    Handler.allowed_hosts = _allowed_hosts_for(host)
     server = ThreadingHTTPServer((host, port), Handler)
     scheme = "http"
     if tls_cert or tls_key:
@@ -2863,11 +2971,12 @@ def serve(host: str = "127.0.0.1", port: int = 9090, *,
         scheme = "https"
     print(f"ULIM web: {scheme}://{host}:{port}/  (пользователь {USER})")
     if host not in ("127.0.0.1", "localhost", "::1"):
-        print("ВНИМАНИЕ: сервер доступен из сети; применяйте --allow-apply осознанно")
+        print("ВНИМАНИЕ: сервер доступен из сети; применение модулей доступно "
+              "при запуске от root, терминал — только с --allow-apply осознанно")
         if scheme == "http":
             print("ВНИМАНИЕ: пароль и данные идут открытым текстом; для сети используйте --tls-cert/--tls-key")
     if allow_apply:
-        print("Применение модулей из веба разрешено (--allow-apply)")
+        print("Терминал из веба разрешён (--allow-apply): shell от имени пользователя ULIM")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

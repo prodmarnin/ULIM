@@ -14,6 +14,7 @@ import ipaddress
 import json
 import logging
 import random
+import re
 import socket
 import struct
 import subprocess
@@ -32,10 +33,54 @@ QTYPE_AAAA = 28
 QTYPE_CNAME = 5
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        return None
+
+
+def _http_open(url: str, timeout: float):
+    """HTTP-запрос без прокси из окружения и без редиректов."""
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _NoRedirect(),
+    )
+    return opener.open(url, timeout=timeout)
+
+
+def _valid_host(value: str) -> bool:
+    if not value or any(ch.isspace() for ch in value) or value.startswith("-"):
+        return False
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except ValueError:
+        return bool(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", value))
+
+
+def _valid_route_dst(value: str) -> bool:
+    if not value or value.startswith("-") or any(ch.isspace() for ch in value):
+        return False
+    try:
+        ipaddress.ip_interface(value)
+        return True
+    except ValueError:
+        return False
+
+
 # ------------------------------------------------------------------ DNS
 def encode_name(name: str) -> bytes:
     parts = [p for p in name.rstrip(".").split(".") if p]
-    return b"".join(bytes([len(p)]) + p.encode("idna") for p in parts) + b"\x00"
+    if not parts:
+        raise ValueError("пустое DNS-имя")
+    encoded = []
+    for part in parts:
+        label = part.encode("idna")
+        if not label or len(label) > 63:
+            raise ValueError(f"метка DNS-имени длиннее 63 байт: {part!r}")
+        encoded.append(bytes([len(label)]) + label)
+    result = b"".join(encoded) + b"\x00"
+    if len(result) > 255:
+        raise ValueError("DNS-имя длиннее 255 байт")
+    return result
 
 
 def build_dns_query(name: str, qtype: int = QTYPE_A, qid: int | None = None) -> bytes:
@@ -124,7 +169,10 @@ def dns_query(server: str, name: str, qtype: int = QTYPE_A, timeout: float = 3.0
         family = socket.AF_INET6 if server_ip.version == 6 else socket.AF_INET
         target = (server, 53)
     except ValueError:
-        info = socket.getaddrinfo(server, 53, type=socket.SOCK_DGRAM)[0]
+        infos = socket.getaddrinfo(server, 53, type=socket.SOCK_DGRAM)
+        if not infos:
+            raise ValueError(f"не удалось разрешить DNS-сервер {server!r}") from None
+        info = infos[0]
         family = info[0]
         target = info[4]
         server_ip = ipaddress.ip_address(target[0])
@@ -212,14 +260,22 @@ class ValidationEngine:
     def ping(self, host: str, count: int = 1, timeout: float = 3.0) -> CheckResult:
         if not which("ping"):
             return CheckResult(f"ping {host}", None, "ping не установлен")
+        if not _valid_host(host):
+            return CheckResult(f"ping {host}", None, "недопустимый адрес/имя узла")
         out = run(["ping", "-c", str(count), "-W", str(int(timeout)), host], timeout=timeout + 2)
+        if out.returncode == 127:
+            return CheckResult(f"ping {host}", None, "ping недоступен")
         text = (out.stdout or out.stderr).strip()
         lines = text.splitlines()
         return CheckResult(f"ping {host}", out.returncode == 0,
                            lines[-1] if lines else "")
 
     def route(self, dst: str) -> CheckResult:
+        if not _valid_route_dst(dst):
+            return CheckResult(f"маршрут к {dst}", None, "недопустимый адрес/подсеть")
         out = run(["ip", "route", "get", dst], timeout=5)
+        if out.returncode == 127:
+            return CheckResult(f"маршрут к {dst}", None, "ip недоступен")
         if out.returncode != 0:
             return CheckResult(f"маршрут к {dst}", False, out.stderr.strip())
         return CheckResult(f"маршрут к {dst}", True, out.stdout.strip())
@@ -229,12 +285,18 @@ class ValidationEngine:
         """Проверить HTTP. accept_any: любой ответ сервера считается успехом.
 
         wait > 0 повторяет запрос: служба может отвечать 503 сразу после
-        старта (prometheus /-/ready), пока не готова.
+        старта (prometheus /-/ready), пока не готова. Прокси из окружения
+        отключён, редиректы запрещены (health не должен уходить на чужой хост).
         """
+        from urllib.parse import urlparse
+
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return CheckResult(f"HTTP {url}", None, "поддерживаются только http/https URL")
 
         def attempt() -> CheckResult:
             try:
-                with urllib.request.urlopen(url, timeout=timeout) as resp:
+                with _http_open(url, timeout) as resp:
                     body = resp.read(512)
                     ok = accept_any or 200 <= resp.status < 400
                     return CheckResult(f"HTTP {url}", ok, f"{resp.status}, {len(body)} байт")
@@ -267,12 +329,20 @@ class ValidationEngine:
         return CheckResult(f"DNS {name} @ {server}", ok, detail)
 
     def interface_addr(self, iface: str, address: str) -> CheckResult:
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", iface or ""):
+            return CheckResult(f"адрес {address} на {iface}", None, "недопустимое имя интерфейса")
         out = run(["ip", "-j", "-4", "addr", "show", "dev", iface], timeout=5)
+        if out.returncode == 127:
+            return CheckResult(f"адрес {address} на {iface}", None, "ip недоступен")
         try:
             data = json.loads(out.stdout or "[]")
         except json.JSONDecodeError:
             data = []
-        found = [a.get("local") for item in data for a in item.get("addr_info", [])]
+        if not isinstance(data, list):
+            data = []
+        found = [a.get("local") for item in data if isinstance(item, dict)
+                 for a in item.get("addr_info", []) if isinstance(a, dict)]
+        found = [str(value) for value in found if value]
         return CheckResult(f"адрес {address} на {iface}", address in found, ", ".join(found))
 
     # -- проверки модуля --

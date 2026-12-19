@@ -22,8 +22,9 @@ from pathlib import Path
 
 from core import __version__
 from core.backup import BackupManager
-from core.configuration_engine import ChangeSet, ConfigurationEngine
+from core.configuration_engine import ChangeSet, ConfigurationEngine, prepare_changeset
 from core.context import load_context
+from core.dependency_manager import DependencyError
 from core.deployment_engine import DeploymentEngine
 from core.fleet import collect_remote, deploy_module, fleet_issues, fleet_lines, shared_subnets
 from core.host_discovery import discover_network
@@ -144,18 +145,24 @@ def _print_changeset(cs: ChangeSet, show_diff: bool = True) -> None:
                 print(diff.rstrip())
 
 
-SECRET_SETTING_MARKS = ("password", "passwd", "secret", "private", "token")
+SECRET_SETTING_MARKS = ("password", "passwd", "secret", "private", "token", "accounts")
+
+
+def _is_secret_setting(key: str) -> bool:
+    low = str(key).lower()
+    return any(mark in low for mark in SECRET_SETTING_MARKS)
 
 
 def _redacted_settings(settings: dict) -> dict:
     """Настройки плана без секретов.
 
     `ulim plan --json` печатает plan.settings целиком, поэтому пароль
-    samba-dc:admin_password уходил в вывод и в логи терминала.
+    samba-dc:admin_password и users:accounts с паролями уходили в вывод
+    и в логи терминала.
     """
     result: dict = {}
     for key, value in settings.items():
-        if any(mark in str(key).lower() for mark in SECRET_SETTING_MARKS):
+        if _is_secret_setting(key):
             result[key] = "***" if value else ""
         else:
             result[key] = value
@@ -189,16 +196,20 @@ def _get_module(modules: ModuleManager, module_id: str):
     return module
 
 
-def _coerce(value: str):
-    low = value.lower()
-    if low in ("true", "yes", "on", "1"):
-        return True
-    if low in ("false", "no", "off", "0"):
-        return False
-    try:
-        return int(value)
-    except ValueError:
+def _coerce(value: str, key: str = ""):
+    # Секретные и многосоставные значения (пароли, accounts) не трогаем:
+    # иначе пароль "true" превращался в "True", а "00123" — в 123.
+    if _is_secret_setting(key):
         return value
+    low = value.lower()
+    if low in ("true", "yes", "on"):
+        return True
+    if low in ("false", "no", "off"):
+        return False
+    # Целые без ведущих нулей (uid/port/stratum); "00123" оставляем строкой.
+    if value.isascii() and value.isdigit() and (value == "0" or not value.startswith("0")):
+        return int(value)
+    return value
 
 
 def _parse_set_pairs(module_ids: list[str], pairs: list[str] | None) -> dict[str, dict]:
@@ -211,7 +222,7 @@ def _parse_set_pairs(module_ids: list[str], pairs: list[str] | None) -> dict[str
             raise SystemExit(f"неверный --set: {pair} (нужно module:key=value)")
         if module_id not in module_ids:
             raise SystemExit(f"--set: модуль {module_id!r} не выбран")
-        overrides.setdefault(module_id, {})[key] = _coerce(value)
+        overrides.setdefault(module_id, {})[key] = _coerce(value, key)
     return overrides
 
 
@@ -278,23 +289,9 @@ def _sync_planned_ports_setting(plan, old_settings: dict, module_overrides: dict
 
 def _effective_ports(cs: ChangeSet) -> set[tuple[str, int]]:
     """Порты модуля с учётом настроек плана (включая изменённые --set)."""
-    ports: set[tuple[str, int]] = {(proto, port) for port, proto in cs.module.ports}
-    settings = cs.plan.settings
-    for key, proto in _PORT_SETTING_PROTO:
-        if key not in settings:
-            continue
-        port = _int_port(settings[key])
-        if port is not None:
-            ports.add((proto, port))
-    for item in settings.get("planned_ports") or []:
-        try:
-            proto, port = item
-        except (TypeError, ValueError):
-            continue
-        port = _int_port(port)
-        if port is not None:
-            ports.add((str(proto), port))
-    return ports
+    from core.configuration_engine import effective_ports
+
+    return effective_ports(cs.module, cs.plan)
 
 
 def _validate_overridden_ports(
@@ -323,7 +320,9 @@ def _validate_overridden_ports(
         if port is None:
             continue
         known = " ".join(getattr(c, "message", "") for c in cs.plan.conflicts)
-        if f"{proto}/{port}" in known or f"{port}/{proto}" in known:
+        import re
+        token_re = re.compile(rf"(?<![A-Za-z0-9]){re.escape(proto)}/{int(port)}(?![0-9])")
+        if token_re.search(known):
             continue
         owner = view.port_owner(port, proto)
         if owner:
@@ -384,21 +383,10 @@ def _rebuild_changesets(
             files = module.render(plan)
             plan.files = files
         plan.packages = module.packages_for()
-        for port, proto in module.ports:
+        from core.configuration_engine import effective_ports
+
+        for proto, port in effective_ports(module, plan):
             planned_ports[(proto, port)] = module_id
-        listen = plan.settings.get("listen_port")
-        if listen:
-            listen_port = _int_port(listen)
-            if listen_port is not None:
-                planned_ports[("udp", listen_port)] = module_id
-        for item in plan.settings.get("planned_ports") or []:
-            try:
-                proto, port = item
-            except (TypeError, ValueError):
-                continue
-            port_value = _int_port(port)
-            if port_value is not None:
-                planned_ports[(str(proto), port_value)] = module_id
         cs = ChangeSet(module=module, plan=plan, files=files, commands=plan.commands)
         return cs
 
@@ -414,6 +402,8 @@ def _rebuild_changesets(
         cross(result)
     for cs in result:
         _validate_overridden_ports(cs, result, view, overrides.get(cs.module_id) or {})
+    for cs in result:
+        prepare_changeset(cs)
     return result
 
 
@@ -688,6 +678,9 @@ def cmd_pkg(args) -> int:
         print(detail)
         return 0 if ok else 1
     if action == "query":
+        if not packaging.valid_package_name(args.name):
+            print(f"недопустимое имя пакета: {args.name!r}")
+            return 2
         manager = packaging.detect_manager()
         installed = packaging.is_installed(args.name, manager)
         version = packaging.installed_version(args.name, manager) if installed else ""
@@ -732,7 +725,7 @@ def cmd_logs(args) -> int:
 
 def cmd_network(args) -> int:
     from core.network_override import (
-        load_overrides, normalize_cidr, override_path, save_overrides,
+        load_overrides, normalize_cidr, override_path, save_overrides, valid_iface,
     )
 
     path = override_path()
@@ -744,6 +737,10 @@ def cmd_network(args) -> int:
             if not iface or not cidr:
                 print(f"неверный формат {pair!r}: нужно ИНТЕРФЕЙС=АДРЕС/МАСКА")
                 return 2
+            if not valid_iface(iface.strip()):
+                print(f"{pair!r}: недопустимое имя интерфейса")
+                return 2
+            iface = iface.strip()
             try:
                 overrides[iface] = normalize_cidr(cidr)
             except ValueError as exc:
@@ -856,7 +853,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_services)
 
     p = sub.add_parser("logs", help="последний лог")
-    p.add_argument("-n", "--lines", type=int, default=30)
+    p.add_argument("-n", "--lines", type=_positive_int, default=30)
     p.set_defaults(func=cmd_logs)
 
     p = sub.add_parser("network", help="задать сеть: топология поверх обнаруженной")
@@ -917,7 +914,16 @@ def main(argv: list[str] | None = None) -> int:
         setup_logging(verbose=getattr(args, "verbose", False))
     if not command:
         return cmd_tui(args)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except SystemExit:
+        raise
+    except KeyboardInterrupt:
+        print("\nпрервано", file=sys.stderr)
+        return 130
+    except DependencyError as exc:
+        print(f"ошибка: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

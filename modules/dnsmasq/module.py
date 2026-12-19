@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 from pathlib import Path
 
 from core.topology import Conflict
@@ -18,6 +19,55 @@ from modules.base import BaseModule, CheckResult, FileChange, ModulePlan, find_f
 
 CONFIG = "/etc/dnsmasq.d/ulim-dnsmasq.conf"
 HEADER = "# Управляется ULIM (linux-infra-manager). Не редактировать вручную.\n"
+HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,15}$")
+
+
+def _validate_render_settings(s: dict, plan: ModulePlan) -> bool:
+    def bad(message: str) -> bool:
+        if message not in plan.warnings:
+            plan.warnings.append(message)
+        return False
+
+    iface = str(s.get("interface") or "")
+    if not IFACE_RE.match(iface) or iface.startswith(("-", ".")):
+        return bad(f"Недопустимый интерфейс dnsmasq {iface!r}: конфиг не формируется")
+    try:
+        network = ipaddress.ip_network(str(s.get("subnet") or ""), strict=False)
+        address = ipaddress.ip_address(str(s.get("address") or ""))
+    except ValueError:
+        return bad("Недопустимые subnet/address dnsmasq: конфиг не формируется")
+    if network.version != 4 or address not in network:
+        return bad("subnet/address dnsmasq вне допустимого диапазона")
+    domain = str(s.get("domain") or "")
+    if not HOST_RE.match(domain) or ".." in domain:
+        return bad(f"Недопустимый domain dnsmasq {domain!r}: конфиг не формируется")
+    if s.get("dhcp_start") or s.get("dhcp_end"):
+        for key in ("dhcp_start", "dhcp_end"):
+            if not s.get(key):
+                continue
+            try:
+                value = ipaddress.ip_address(str(s[key]))
+            except ValueError:
+                return bad(f"Недопустимый адрес {key} dnsmasq")
+            if value not in network:
+                return bad(f"{key} вне подсети dnsmasq")
+    forward_zone = str(s.get("forward_zone") or "")
+    forward_dns = str(s.get("forward_dns") or "")
+    if forward_zone or forward_dns:
+        if not (forward_zone and forward_dns) or not HOST_RE.match(forward_zone):
+            return bad("Недопустимые forward_zone/forward_dns dnsmasq")
+        try:
+            ipaddress.ip_address(forward_dns)
+        except ValueError:
+            if not HOST_RE.match(forward_dns):
+                return bad("Недопустимый forward_dns dnsmasq")
+    for server in s.get("upstream_dns") or []:
+        try:
+            ipaddress.ip_address(str(server))
+        except ValueError:
+            return bad(f"Недопустимый upstream DNS {server!r}")
+    return True
 
 
 class DnsmasqModule(BaseModule):
@@ -144,6 +194,8 @@ class DnsmasqModule(BaseModule):
         if "interface" not in plan.settings:
             return []
         s = plan.settings
+        if not _validate_render_settings(s, plan):
+            return []
         lines = [HEADER.rstrip(), f"# подсеть {s['subnet']}, интерфейс {s['interface']}", ""]
         lines += [
             f"interface={s['interface']}",
@@ -179,23 +231,34 @@ class DnsmasqModule(BaseModule):
     def reconfigure(self, plan: ModulePlan) -> list[FileChange]:
         """Пересчитать DHCP-диапазон после --set subnet/address/interface.
 
-        analyze() считает диапазон до применения --set, поэтому при смене
-        подсети старый результат недействителен: если пользователь не задал
-        dhcp_start/dhcp_end явно, диапазон ищется заново.
+        analyze() считает диапазон до применения --set, поэтому если старый
+        диапазон не входит в новую подсеть (или не задан), ищем заново.
         """
         s = plan.settings
-        if not s.get("dhcp_start") and "subnet" in s:
+        if "subnet" in s:
             try:
-                network = ipaddress.ip_network(s["subnet"], strict=False)
+                network = ipaddress.ip_network(str(s["subnet"]), strict=False)
             except ValueError:
                 network = None
             if network is not None:
-                reserved = set(s.get("reserved") or [])
-                if s.get("address"):
-                    reserved.add(s["address"])
-                found = find_free_range(network, reserved)
-                if found:
-                    s["dhcp_start"], s["dhcp_end"] = str(found[0]), str(found[1])
+                inside = False
+                try:
+                    start = ipaddress.ip_address(str(s.get("dhcp_start") or ""))
+                    end = ipaddress.ip_address(str(s.get("dhcp_end") or ""))
+                    inside = (start in network and end in network
+                              and s.get("dhcp_start") and s.get("dhcp_end"))
+                except ValueError:
+                    inside = False
+                if not inside:
+                    reserved = set(s.get("reserved") or [])
+                    if s.get("address"):
+                        reserved.add(s["address"])
+                    found = find_free_range(network, reserved)
+                    if found:
+                        s["dhcp_start"], s["dhcp_end"] = str(found[0]), str(found[1])
+                    else:
+                        s.pop("dhcp_start", None)
+                        s.pop("dhcp_end", None)
         files = self.render(plan)
         plan.files = files
         return files

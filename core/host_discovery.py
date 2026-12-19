@@ -54,6 +54,14 @@ def _scan_targets(snapshot: Snapshot, max_hosts: int,
             warnings.append(f"подсеть {network}: активное сканирование поддерживает IPv4")
         elif network.prefixlen < 31 and network not in subnets:
             subnets.append(network)
+    # Схлопываем перекрывающиеся подсети: /25 внутри /24 не должен
+    # дублировать цели и расходовать лимит max_hosts дважды.
+    collapsed: list[ipaddress.IPv4Network] = []
+    for network in sorted(subnets, key=lambda n: (n.prefixlen, int(n.network_address))):
+        if any(network.subnet_of(existing) for existing in collapsed):
+            continue
+        collapsed.append(network)
+    subnets = collapsed
     if primary:
         subnets.sort(key=lambda net: (0 if any(n.version == net.version and net.subnet_of(n)
                                                for n in primary.subnets()) else 1,

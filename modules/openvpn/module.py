@@ -136,7 +136,12 @@ class OpenvpnModule(BaseModule):
         s = plan.settings
         if "subnet" not in s:
             return []
-        subnet = ipaddress.ip_network(s["subnet"])
+        try:
+            subnet = ipaddress.ip_network(str(s.get("subnet") or ""), strict=False)
+        except ValueError:
+            plan.warnings.append(f"Недопустимая VPN-подсеть {s.get('subnet')!r}: конфиг OpenVPN не формируется")
+            return []
+        pki_dir = PKI_DIR
         lines = [
             HEADER.rstrip(),
             "port 1194",
@@ -144,10 +149,10 @@ class OpenvpnModule(BaseModule):
             "dev tun",
             "topology subnet",
             f"server {subnet.network_address} {subnet.netmask}",
-            f"ca {s['pki_dir']}/ca.crt",
-            f"cert {s['pki_dir']}/server.crt",
-            f"key {s['pki_dir']}/server.key",
-            f"tls-crypt {s['pki_dir']}/tc.key",
+            f"ca {pki_dir}/ca.crt",
+            f"cert {pki_dir}/server.crt",
+            f"key {pki_dir}/server.key",
+            f"tls-crypt {pki_dir}/tc.key",
             "dh none",
             "keepalive 10 120",
             "persist-key",
@@ -155,9 +160,13 @@ class OpenvpnModule(BaseModule):
             "status /var/log/openvpn-status.log",
             "verb 3",
         ]
-        for network in s["lan_routes"]:
-            net = ipaddress.ip_network(network)
-            lines.append(f'push "route {net.network_address} {net.netmask}"')
+        routes = s.get("lan_routes") if isinstance(s.get("lan_routes"), list) else []
+        for network in routes:
+            try:
+                net = ipaddress.ip_network(str(network))
+                lines.append(f'push "route {net.network_address} {net.netmask}"')
+            except ValueError:
+                continue
         return [FileChange(path=CONFIG, content="\n".join(lines) + "\n", reason="конфигурация OpenVPN")]
 
     def validate_static(self, files: list[FileChange]) -> list[CheckResult]:

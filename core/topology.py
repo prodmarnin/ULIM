@@ -414,10 +414,13 @@ class TopologyEngine:
                     nodes=[node.id],
                 ))
 
-        # 2. дубли IP на разных интерфейсах
+        # 2. дубли IP на разных интерфейсах (только global: link-local
+        # одинаков на разных интерфейсах — это нормально)
         seen: dict[str, TopoNode] = {}
         for node in nodes.values():
             if node.kind != "address":
+                continue
+            if node.params.get("scope") != "global":
                 continue
             ip = node.params.get("iface", "") + "|" + node.label.split("/")[0]
             _iface, address = ip.split("|", 1)
@@ -633,6 +636,23 @@ class TopologyView:
             if not _is_ignored(info.network):
                 nets.append(info.network)
         return nets
+
+    def lan_networks(self) -> list[str]:
+        """IPv4-подсети локальных (не внешних/туннельных) интерфейсов."""
+        primary = self.snapshot.primary_interface()
+        primary_name = primary.name if primary else ""
+        excluded = {"loopback", "tun", "wireguard", "veth", "vxlan"}
+        result: list[str] = []
+        for iface in self.lan_candidates():
+            if iface.name == primary_name or iface.kind in excluded:
+                continue
+            for addr in iface.ipv4():
+                if addr.scope != "global":
+                    continue
+                net = str(addr.network)
+                if net not in result:
+                    result.append(net)
+        return result
 
     def overlap(self, cidr: str) -> list[ipaddress._BaseNetwork]:
         """С чем пересекается запрошенная подсеть."""

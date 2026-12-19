@@ -8,12 +8,18 @@
 """
 from __future__ import annotations
 
+import secrets
 from pathlib import Path
 
 from modules.base import BaseModule, CheckResult, CommandAction, ModulePlan
 
 REPO_URL = "https://repo.yandex.ru/yandex-browser/rpm/stable/x86_64/"
-TMP_RPM = "/tmp/yandex-browser.rpm"
+TMP_PREFIX = "/tmp/ulim-yandex-"
+
+
+def runtime_tmp_path() -> str:
+    """Непредсказуемый путь в /tmp (защита от symlink-атаки при root)."""
+    return f"{TMP_PREFIX}{secrets.token_hex(8)}.rpm"
 
 
 class YandexBrowserModule(BaseModule):
@@ -37,22 +43,35 @@ class YandexBrowserModule(BaseModule):
         return []
 
     def prepare_apply(self, plan: ModulePlan) -> list:
+        from core.packaging import detect_manager
+
         source = str(plan.settings.get("rpm") or "").strip()
         plan.commands.clear()
         if not source:
             return []
         if source.startswith(("http://", "https://")):
-            plan.commands.append(CommandAction(
-                f"скачать {source}", ["curl", "-fL", source, "-o", TMP_RPM],
-            ))
-            local = TMP_RPM
-        else:
-            local = source
-            if not Path(local).is_file():
-                plan.warnings.append(f"файл не найден: {local}")
+            if source.startswith("http://"):
+                plan.warnings.append("HTTP-источник RPM небезопасен: используйте https://")
                 return []
+            tmp = runtime_tmp_path()
+            plan.commands.append(CommandAction(
+                f"скачать {source}", ["curl", "-fL", "--proto", "=https", "--tlsv1.2",
+                                      source, "-o", tmp],
+            ))
+            install_path = tmp
+        else:
+            local = Path(source).expanduser()
+            if not local.is_file():
+                plan.warnings.append(f"файл не найден: {source}")
+                return []
+            install_path = str(local.resolve())
+        manager = detect_manager()
+        if manager and manager.file_install:
+            argv = [*manager.file_install, install_path]
+        else:
+            argv = ["rpm", "-Uvh", install_path]
         plan.commands.append(CommandAction(
-            f"установить {local}", ["apt-get", "install", "-y", local],
+            f"установить {install_path}", argv,
             check_argv=["rpm", "-q", "yandex-browser-stable"],
         ))
         return []

@@ -81,10 +81,24 @@ class SshdModule(BaseModule):
         s = plan.settings
         if "port" not in s:
             return []
-        content = HEADER + f"""Port {s['port']}
-PermitRootLogin {s['permit_root_login']}
-MaxAuthTries {s['max_auth_tries']}
-LoginGraceTime {s['login_grace_time']}
+        try:
+            port = int(s.get("port"))
+            tries = int(s.get("max_auth_tries", 3))
+            grace = int(s.get("login_grace_time", 30))
+        except (TypeError, ValueError):
+            plan.warnings.append("Недопустимые числовые параметры sshd: конфиг не формируется")
+            return []
+        if not (1 <= port <= 65535 and 1 <= tries <= 10 and 1 <= grace <= 600):
+            plan.warnings.append("Параметры sshd вне допустимых диапазонов (порт/попытки/grace)")
+            return []
+        permit = str(s.get("permit_root_login") or "prohibit-password").strip().lower()
+        if permit not in ("yes", "no", "prohibit-password", "forced-commands-only"):
+            plan.warnings.append(f"Недопустимый PermitRootLogin {permit!r}: конфиг sshd не формируется")
+            return []
+        content = HEADER + f"""Port {port}
+PermitRootLogin {permit}
+MaxAuthTries {tries}
+LoginGraceTime {grace}
 """
         return [FileChange(path=CONFIG, content=content, mode=0o600,
                            reason="ограничения SSH-сервера")]

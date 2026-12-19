@@ -127,14 +127,37 @@ class KeepalivedModule(BaseModule):
         s = plan.settings
         if "vip" not in s:
             return []
+        import ipaddress
+
+        interface = str(s.get("interface") or "")
+        if not re.match(r"^[A-Za-z0-9_.:-]{1,15}$", interface) or interface.startswith(("-", ".")):
+            warning = f"Недопустимый интерфейс {interface!r}: конфиг keepalived не формируется"
+            if warning not in plan.warnings:
+                plan.warnings.append(warning)
+            return []
+        try:
+            vip = str(ipaddress.ip_address(str(s.get("vip"))))
+            prefix = int(s.get("prefix"))
+            router_id = int(s.get("router_id"))
+            priority = int(s.get("priority"))
+        except (TypeError, ValueError):
+            warning = "Недопустимые параметры VIP/prefix/router_id/priority: конфиг keepalived не формируется"
+            if warning not in plan.warnings:
+                plan.warnings.append(warning)
+            return []
+        if not 1 <= prefix <= 32 or not 1 <= router_id <= 255 or not 1 <= priority <= 254:
+            warning = "Параметры keepalived вне диапазона (prefix 1..32, router_id 1..255, priority 1..254)"
+            if warning not in plan.warnings:
+                plan.warnings.append(warning)
+            return []
         block = f"""vrrp_instance ULIM {{
     state BACKUP
-    interface {s['interface']}
-    virtual_router_id {s['router_id']}
-    priority {s['priority']}
+    interface {interface}
+    virtual_router_id {router_id}
+    priority {priority}
     advert_int 1
     virtual_ipaddress {{
-        {s['vip']}/{s['prefix']}
+        {vip}/{prefix}
     }}
 }}"""
         original = read_text(CONFIG)

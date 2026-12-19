@@ -18,6 +18,25 @@ from modules.base import (BaseModule, CheckResult, CommandAction, FileChange, Mo
 
 CONFIG = "/etc/sssd/sssd.conf"
 HEADER = "# Управляется ULIM (linux-infra-manager). Не редактировать вручную.\n"
+DOMAIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+
+
+def valid_domain(value: str) -> bool:
+    return bool(value) and bool(DOMAIN_RE.match(value)) and ".." not in value
+
+
+def valid_server(value: str) -> bool:
+    """IP-адрес или FQDN для ad_server (без переводов строк/метасимволов)."""
+    if not value or ".." in value:
+        return False
+    try:
+        import ipaddress
+
+        ipaddress.ip_address(value)
+        return True
+    except ValueError:
+        return bool(HOST_RE.match(value))
 
 
 class SssdModule(BaseModule):
@@ -36,35 +55,67 @@ class SssdModule(BaseModule):
     ports: list[tuple[int, str]] = []
     topology_keys = ["ports"]
 
+    def _sync_service(self, plan: ModulePlan) -> None:
+        domain = str(plan.settings.get("domain") or "").strip()
+        if domain and not valid_domain(domain):
+            plan.warnings.append(f"Недопустимый домен {domain!r}: нужны буквы/цифры/точки")
+            domain = ""
+        if domain:
+            self.service = "sssd"
+            plan.service_actions = ["enable", "restart"]
+            # --set применяется после analyze: убираем устаревшее предупреждение
+            plan.warnings[:] = [w for w in plan.warnings if not w.startswith("Домен не задан")]
+        else:
+            # sssd без домена не стартует: не пытаемся запускать службу
+            self.service = ""
+            plan.service_actions = []
+            warning = "Домен не задан: --set sssd:domain=<домен> --set sssd:server=<ip>"
+            if warning not in plan.warnings:
+                plan.warnings.append(warning)
+
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
         plan = ModulePlan(self.id, self.title)
         plan.settings.setdefault("domain", "")
         plan.settings.setdefault("server", "")
         plan.settings.setdefault("admin_password", "")
-        plan.warnings.append("Домен не задан: --set sssd:domain=<домен> --set sssd:server=<ip>")
         plan.notes.append("После конфига включите вход в домен вручную: authselect select sssd")
-        if not plan.settings.get("domain"):
-            # sssd без домена не стартует: не пытаемся запускать службу
-            self.service = ""
         plan.notes.append("Порт LDAP/Kerberos обнаруживается в listening-портах, если DC рядом")
         for port, proto, service in ((389, "tcp", "LDAP"), (88, "tcp", "Kerberos"), (445, "tcp", "SMB")):
             if not view.port_free(port, proto):
                 plan.notes.append(f"{service} ({proto}/{port}) уже слушает {view.port_owner(port, proto)}")
-        plan.service_actions = ["enable", "restart"]
+        self._sync_service(plan)
         return plan
+
+    def reconfigure(self, plan: ModulePlan) -> list[FileChange]:
+        self._sync_service(plan)
+        files = self.render(plan)
+        plan.files = files
+        return files
 
     def render(self, plan: ModulePlan) -> list[FileChange]:
         s = plan.settings
-        if not s.get("domain"):
+        domain = str(s.get("domain") or "").strip()
+        if not domain:
+            return []
+        if not valid_domain(domain):
+            warning = f"Недопустимый домен {domain!r}: конфиг SSSD не формируется"
+            if warning not in plan.warnings:
+                plan.warnings.append(warning)
+            return []
+        server = str(s.get("server") or "").strip()
+        if server and not valid_server(server):
+            warning = f"Недопустимый сервер домена {server!r}: конфиг SSSD не формируется"
+            if warning not in plan.warnings:
+                plan.warnings.append(warning)
             return []
         original = read_text(CONFIG)
-        domain_block = f"""[domain/{s['domain']}]
+        domain_block = f"""[domain/{domain}]
 id_provider = ad
 auth_provider = ad
 access_provider = ad
-ad_domain = {s['domain']}"""
-        if s.get("server"):
-            domain_block += f"\nad_server = {s['server']}"
+ad_domain = {domain}"""
+        if server:
+            domain_block += f"\nad_server = {server}"
         if "[sssd]" in original:
             # Второй [sssd] сделал бы конфиг невалидным (дубль секции).
             # Добавляем только [domain/...], а в существующую [sssd] дописываем
@@ -73,48 +124,60 @@ ad_domain = {s['domain']}"""
             if "domains" not in re.search(r"^\[sssd\].*?(?=^\[|\Z)", original, re.S | re.M).group(0):
                 original = re.sub(
                     r"(^\[sssd\][^\n]*\n)",
-                    rf"\1domains = {s['domain']}\n",
+                    rf"\1domains = {domain}\n",
                     original, count=1, flags=re.M,
                 )
-                plan.notes.append(f"В [sssd] добавлено domains = {s['domain']}")
+                plan.notes.append(f"В [sssd] добавлено domains = {domain}")
             else:
-                plan.warnings.append(
+                warning = (
                     f"В {CONFIG} [sssd] уже содержит domains: проверьте, что там есть "
-                    f"domains = {s['domain']} (ULIM не перезаписывает чужое значение)"
+                    f"domains = {domain} (ULIM не перезаписывает чужое значение)"
                 )
+                if warning not in plan.warnings:
+                    plan.warnings.append(warning)
         else:
             block = f"""[sssd]
 services = nss, pam
-domains = {s['domain']}
+domains = {domain}
 
 {domain_block}"""
         return [FileChange(path=CONFIG, content=merge_managed_block(original, self.id, block),
                            mode=0o600, reason="домен SSSD")]
 
-    JOIN_SCRIPT = "/usr/local/sbin/ulim-domain-join.sh"
-
     def prepare_apply(self, plan: ModulePlan) -> list[FileChange]:
         """Ввод машины в домен, если задан пароль администратора.
 
-        Пароль не попадает в argv: он в скрипте с правами 0700.
-        adcli есть в ALT/Debian/Fedora и умеет --stdin-password.
+        Пароль не попадает в argv и в файлы: adcli читает его из stdin
+        (--stdin-password), процесс отсоединён от управляющего терминала.
         """
+        self._sync_service(plan)
         files = super().prepare_apply(plan)
+        plan.commands[:] = [c for c in plan.commands if c.description != "вступить в домен"]
         s = plan.settings
-        if s.get("domain") and s.get("admin_password") and s.get("server"):
-            script = f"""#!/bin/sh
-# Управляется ULIM (linux-infra-manager). Не редактировать вручную.
-set -e
-printf '%s\\n' '{s['admin_password']}' | adcli join \
-    --domain-controller {s['server']} -U Administrator --stdin-password {s['domain']}
-"""
-            files.append(FileChange(path=self.JOIN_SCRIPT, content=script, mode=0o700,
-                                    reason="ввод в домен (adcli)"))
-            plan.commands.append(CommandAction(
-                "вступить в домен", ["sh", self.JOIN_SCRIPT],
-                check_argv=["test", "-f", "/etc/krb5.keytab"],
-            ))
-            plan.notes.append(f"Ввод в домен: adcli join через {s['server']}")
+        domain = str(s.get("domain") or "").strip()
+        server = str(s.get("server") or "").strip()
+        password = str(s.get("admin_password") or "")
+        if domain and server and password:
+            if not valid_domain(domain) or not valid_server(server):
+                warning = "Ввод в домен пропущен: недопустимый домен или сервер"
+                if warning not in plan.warnings:
+                    plan.warnings.append(warning)
+            elif "\n" in password or "\r" in password:
+                warning = "Ввод в домен пропущен: перевод строки в пароле недопустим"
+                if warning not in plan.warnings:
+                    plan.warnings.append(warning)
+            else:
+                plan.commands.append(CommandAction(
+                    "вступить в домен",
+                    ["adcli", "join", "--domain-controller", server,
+                     "-U", "Administrator", "--stdin-password", domain],
+                    check_argv=["test", "-f", "/etc/krb5.keytab"],
+                    input_text=password + "\n",
+                    detach_tty=True,
+                ))
+                note = f"Ввод в домен: adcli join через {server}"
+                if note not in plan.notes:
+                    plan.notes.append(note)
         plan.files = files
         return files
 

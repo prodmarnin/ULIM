@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import re
 import tempfile
 from pathlib import Path
 
@@ -24,6 +25,8 @@ from modules.base import (
 
 CONFIG = "/etc/samba/smb.conf"
 SHARE_DIR = "/srv/samba/ulim"
+SHARE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+ALLOWED_PATH_PREFIX = "/srv/samba/"
 
 
 class SambaModule(BaseModule):
@@ -44,6 +47,12 @@ class SambaModule(BaseModule):
         else:
             self.service = self.detect_service("smb", "smbd")
 
+    def _sync_commands(self, plan: ModulePlan) -> None:
+        path = str(plan.settings.get("path") or SHARE_DIR).strip()
+        plan.commands[:] = [CommandAction(
+            f"создать каталог {path}", ["mkdir", "-p", path],
+        )]
+
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
         plan = ModulePlan(self.id, self.title)
         owner = view.port_owner(445, "tcp")
@@ -53,19 +62,34 @@ class SambaModule(BaseModule):
         plan.settings["path"] = SHARE_DIR
         plan.notes.append(f"Общий каталог: {SHARE_DIR} (доступ группе users)")
         plan.notes.append("Пользователь SMB: создайте вручную: smbpasswd -a <пользователь>")
-        plan.commands.append(CommandAction(
-            f"создать каталог {SHARE_DIR}", ["mkdir", "-p", SHARE_DIR],
-        ))
         plan.service_actions = ["enable", "restart"]
+        self._sync_commands(plan)
         return plan
+
+    def reconfigure(self, plan: ModulePlan) -> list[FileChange]:
+        self._sync_commands(plan)
+        files = self.render(plan)
+        plan.files = files
+        return files
 
     def render(self, plan: ModulePlan) -> list[FileChange]:
         s = plan.settings
         if "path" not in s:
             return []
-        block = f"""[{s['share']}]
+        share = str(s.get("share") or "").strip()
+        path = str(s.get("path") or "").strip()
+        if not SHARE_RE.match(share):
+            plan.warnings.append(f"Недопустимое имя шары Samba {share!r}: секция не формируется")
+            return []
+        if (not path.startswith(ALLOWED_PATH_PREFIX) or "\n" in path or "\r" in path
+                or ".." in path or " " in path):
+            plan.warnings.append(
+                f"Недопустимый путь шары {path!r}: разрешён только {ALLOWED_PATH_PREFIX}..."
+            )
+            return []
+        block = f"""[{share}]
    comment = ULIM share
-   path = {s['path']}
+   path = {path}
    browseable = yes
    read only = no
    valid users = @users

@@ -25,6 +25,8 @@ IFACE = "ulim0"
 SERVER_CONF = "/etc/wireguard/ulim0.conf"
 HEADER = "# Управляется ULIM (linux-infra-manager). Не редактировать вручную.\n"
 HOSTNAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,253}$")
+KEY_RE = re.compile(r"^[A-Za-z0-9+/=_-]{1,128}$")
+ENDPOINT_HOST_RE = re.compile(r"^[A-Za-z0-9._:-]{1,253}$")
 
 
 def valid_hostname(name: str) -> bool:
@@ -34,6 +36,65 @@ def valid_hostname(name: str) -> bool:
     if name in (".", "..") or ".." in name:
         return False
     return bool(HOSTNAME_RE.match(name))
+
+
+def _safe_scalar(value) -> bool:  # noqa: ANN001
+    text = str(value)
+    return not any(ch in text for ch in ("\n", "\r", "\x00", "[", "]")) and bool(text)
+
+
+def _valid_host(value: str) -> bool:
+    if not _safe_scalar(value):
+        return False
+    try:
+        import ipaddress
+
+        ipaddress.ip_address(value.split("%", 1)[0])
+        return True
+    except ValueError:
+        return bool(HOSTNAME_RE.match(value)) and ".." not in value
+
+
+def _valid_peer_endpoint(value: str) -> bool:
+    if not _safe_scalar(value) or any(ch.isspace() for ch in value):
+        return False
+    host, sep, port = value.rpartition(":")
+    if not sep or not host:
+        return False
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if not host or not host.isascii():
+        return False
+    try:
+        port_num = int(port)
+    except ValueError:
+        return False
+    if not 1 <= port_num <= 65535:
+        return False
+    try:
+        import ipaddress
+
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return bool(HOSTNAME_RE.match(host)) and ".." not in host
+
+
+def _valid_allowed_ips(value: str) -> bool:
+    text = str(value)
+    if not text or not _safe_scalar(text) or any(ch.isspace() for ch in text):
+        return False
+    for chunk in text.split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            return False
+        try:
+            import ipaddress
+
+            ipaddress.ip_network(chunk, strict=False)
+        except ValueError:
+            return False
+    return True
 
 
 def generate_keypair(wg: str = "wg") -> tuple[str, str] | None:
@@ -235,6 +296,57 @@ class WireguardModule(BaseModule):
         plan.service_actions = ["enable", "restart"]
         return plan
 
+    def _settings_ok(self, plan: ModulePlan) -> bool:
+        """Проверить поля перед записью в конфиг (запрет инъекций строк)."""
+        s = plan.settings
+
+        def reject(message: str) -> bool:
+            if message not in plan.warnings:
+                plan.warnings.append(message)
+            return False
+
+        for key in ("server_ip", "client_ip"):
+            value = str(s.get(key) or "")
+            try:
+                import ipaddress
+
+                iface = ipaddress.ip_interface(value)
+                if iface.version != 4:
+                    return reject(f"Недопустимый {key} {value!r}")
+            except ValueError:
+                return reject(f"Недопустимый {key} {value!r}")
+        try:
+            import ipaddress
+
+            sub = ipaddress.ip_network(str(s.get("subnet") or ""), strict=False)
+            if sub.version != 4:
+                return reject("VPN-подсеть должна быть IPv4")
+        except ValueError:
+            return reject(f"Недопустимая VPN-подсеть {s.get('subnet')!r}")
+        try:
+            port = int(s.get("listen_port"))
+        except (TypeError, ValueError):
+            return reject("Недопустимый ListenPort")
+        if not 1 <= port <= 65535:
+            return reject("Недопустимый ListenPort")
+        for key in ("server_private", "server_public", "client_private", "client_public"):
+            value = str(s.get(key) or "")
+            if not KEY_RE.match(value):
+                return reject(f"Недопустимый ключ WireGuard в поле {key}")
+        endpoint = str(s.get("endpoint") or "")
+        if endpoint and not _valid_host(endpoint):
+            return reject(f"Недопустимый endpoint {endpoint!r}")
+        if s.get("peer_public_key"):
+            if not KEY_RE.match(str(s.get("peer_public_key"))):
+                return reject("Недопустимый peer_public_key")
+            if s.get("peer_name") and not valid_hostname(str(s.get("peer_name"))):
+                return reject("Недопустимый peer_name")
+            if s.get("peer_endpoint") and not _valid_peer_endpoint(str(s.get("peer_endpoint"))):
+                return reject("Недопустимый peer_endpoint (нужен host:port)")
+            if s.get("peer_allowed_ips") and not _valid_allowed_ips(str(s.get("peer_allowed_ips"))):
+                return reject("Недопустимый peer_allowed_ips (нужен список CIDR)")
+        return True
+
     def render(self, plan: ModulePlan) -> list[FileChange]:
         s = plan.settings
         if "subnet" not in s or s.get("keys_pending"):
@@ -247,6 +359,8 @@ class WireguardModule(BaseModule):
             )
             if warning not in plan.warnings:
                 plan.warnings.append(warning)
+            return []
+        if not self._settings_ok(plan):
             return []
         subnet = s["subnet"]
         prefix = ipaddress.ip_network(subnet, strict=False).prefixlen

@@ -98,7 +98,7 @@ class NginxProxyAuthTest(unittest.TestCase):
         plan.settings.update({
             "port": 80,
             "server_name": "web.au-team.irpo",
-            "root": "/tmp",
+            "root": "/srv/www",
             "address": "",
             "proxy_pass": "http://192.168.100.2:80",
             "auth_user": "admin",
@@ -110,6 +110,7 @@ class NginxProxyAuthTest(unittest.TestCase):
         self.assertIn("auth_basic", site.content)
         htpasswd = next(f for f in files if ".htpasswd" in f.path)
         self.assertTrue(htpasswd.content.startswith("admin:{SHA}"))
+        self.assertEqual(htpasswd.mode, 0o644)
 
 
 class WireguardAlignmentTest(unittest.TestCase):

@@ -9,6 +9,8 @@
 """
 from __future__ import annotations
 
+import ipaddress
+import re
 import tempfile
 from pathlib import Path
 
@@ -99,23 +101,48 @@ class FrrModule(BaseModule):
         s = plan.settings
         if "interfaces" not in s:
             return []
+        interfaces = s.get("interfaces")
+        networks = s.get("networks")
+        if not isinstance(interfaces, list) or not isinstance(networks, list):
+            plan.warnings.append("Недопустимые interfaces/networks FRR: конфиг не формируется")
+            return []
+        hostname = str(s.get("hostname") or "ulim")
+        router_id = str(s.get("router_id") or "0.0.0.0")
+        if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", hostname):
+            plan.warnings.append(f"Недопустимый hostname FRR {hostname!r}")
+            return []
+        try:
+            ipaddress.ip_address(router_id)
+        except ValueError:
+            plan.warnings.append(f"Недопустимый router-id FRR {router_id!r}")
+            return []
+        for iface in interfaces:
+            if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", str(iface)):
+                plan.warnings.append(f"Недопустимое имя интерфейса FRR {iface!r}")
+                return []
+        for net in networks:
+            try:
+                ipaddress.ip_network(str(net), strict=False)
+            except ValueError:
+                plan.warnings.append(f"Недопустимая сеть FRR {net!r}")
+                return []
         lines = [HEADER.rstrip(), "frr defaults traditional",
-                 f"hostname {s.get('hostname') or 'ulim'}",
+                 f"hostname {hostname}",
                  "log syslog informational",
                  "service integrated-vtysh-config",
                  "!", "! zebra: интерфейсы видны FRR, адреса не меняются"]
-        tunnels = set(s.get("tunnel_interfaces") or [])
-        for name in s["interfaces"]:
+        tunnels = set(s.get("tunnel_interfaces") or []) if isinstance(s.get("tunnel_interfaces"), list) else set()
+        for name in interfaces:
             lines.append(f"interface {name}")
             if name in tunnels:
                 # поверх туннелей OSPF лучше в point-to-point: без выбора DR/BDR
                 lines.append(" ip ospf network point-to-point")
             lines.append("!")
         lines += ["! ip_forward не меняется: это отдельное решение админа", ""]
-        if s.get("enable_ospf") and s.get("networks"):
-            lines += ["router ospf", " ospf router-id " + str(s.get("router_id") or "0.0.0.0")]
-            for net in s["networks"]:
-                lines.append(f" network {net} area 0")
+        if s.get("enable_ospf") and networks:
+            lines += ["router ospf", " ospf router-id " + router_id]
+            for net in networks:
+                lines.append(f" network {ipaddress.ip_network(str(net), strict=False)} area 0")
             lines.append("!")
         return [FileChange(path=CONFIG, content="\n".join(lines) + "\n",
                            reason="базовая конфигурация FRR")]

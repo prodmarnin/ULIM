@@ -74,7 +74,7 @@ sudo ./bin/ulim apply dnsmasq        # применение (спросит по
 ```sh
 ./bin/ulim web                          # http://127.0.0.1:9090
 ./bin/ulim web --port 8080 --listen 0.0.0.0
-sudo ./bin/ulim web --allow-apply        # разрешить применение модулей из веба
+sudo ./bin/ulim web --allow-apply        # разрешить терминал из веба (shell)
 ```
 
 Для доступа по сети включайте HTTPS (иначе пароль идёт открытым текстом):
@@ -322,7 +322,7 @@ python3 -m unittest discover -s tests -t .
 конфликты, выбор DHCP-диапазона, планы dnsmasq/wireguard/nginx/ufw, порядок
 зависимостей, бэкап/восстановление, транзакционный откат deployment, разбор
 DNS-пакетов, заданная сеть (`network_override`), веб-API (`ulim web`),
-совместимость с Python 3.8 и ALT Linux. Полный набор на Fedora: 263 теста,
+совместимость с Python 3.8 и ALT Linux. Полный набор на Fedora: 304 теста,
 все проходят.
 
 ```sh

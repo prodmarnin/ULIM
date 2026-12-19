@@ -42,7 +42,7 @@ class ChronyModule(BaseModule):
 
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
         plan = ModulePlan(self.id, self.title)
-        networks = [str(net) for net in view.used_networks() if net.version == 4]
+        networks = view.lan_networks()
         path, standalone = config_target()
         plan.settings["config_path"] = path
         plan.settings["standalone"] = standalone
@@ -60,7 +60,23 @@ class ChronyModule(BaseModule):
         s = plan.settings
         if "config_path" not in s:
             return []
-        block = "\n".join(f"allow {network}" for network in s["networks"]) or "# нет локальных подсетей"
+        # Путь конфига всегда вычисляем заново (не из --set): нельзя
+        # переопределить его на /etc/passwd или другой системный файл.
+        path, standalone = config_target()
+        s["config_path"] = path
+        s["standalone"] = standalone
+        networks = s.get("networks") or []
+        if not isinstance(networks, list):
+            networks = []
+        allowed = []
+        for network in networks:
+            try:
+                import ipaddress
+
+                allowed.append(str(ipaddress.ip_network(str(network), strict=False)))
+            except ValueError:
+                plan.warnings.append(f"Недопустимая сеть chrony {network!r} пропущена")
+        block = "\n".join(f"allow {network}" for network in allowed) or "# нет локальных подсетей"
         try:
             stratum = int(s.get("stratum") or 0)
         except (TypeError, ValueError):
@@ -69,11 +85,11 @@ class ChronyModule(BaseModule):
             # локальный сервер времени заданного стратума (ДЭ: ISP = stratum 5)
             block = f"local stratum {stratum}\n" + block
         block += "\n"
-        if s["standalone"]:
+        if standalone:
             content = HEADER + block
         else:
-            content = merge_managed_block(read_text(s["config_path"]), self.id, block)
-        return [FileChange(path=s["config_path"], content=content, reason="разрешение NTP для локальной сети")]
+            content = merge_managed_block(read_text(path), self.id, block)
+        return [FileChange(path=path, content=content, reason="разрешение NTP для локальной сети")]
 
     def validate_static(self, files: list[FileChange]) -> list[CheckResult]:
         binary = self.tool("chronyd")
@@ -99,8 +115,9 @@ class ChronyModule(BaseModule):
         results = [validator.service("chronyd"), validator.udp_listener(123, wait=10)]
         if self.tool("chronyc"):
             out = self.run(["chronyc", "tracking"])
+            detail = (out.stdout or out.stderr).strip()
+            first = detail.splitlines()[0] if detail else ""
             results.append(CheckResult(
-                "chronyc tracking", out.returncode == 0,
-                (out.stdout or out.stderr).strip().splitlines()[0] if (out.stdout or out.stderr) else "",
+                "chronyc tracking", out.returncode == 0, first,
             ))
         return results

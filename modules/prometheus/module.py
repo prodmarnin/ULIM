@@ -49,8 +49,17 @@ class PrometheusModule(BaseModule):
         s = plan.settings
         if "targets" not in s:
             return []
+        targets = s.get("targets")
+        if not isinstance(targets, list):
+            plan.warnings.append("Недопустимый список targets Prometheus")
+            return []
+        import re
         jobs = ""
-        for target in s["targets"]:
+        for target in targets:
+            target = str(target)
+            if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,255}", target):
+                plan.warnings.append(f"Недопустимая цель Prometheus {target!r}")
+                return []
             jobs += f"""  - job_name: node
     static_configs:
       - targets: ["{target}"]

@@ -10,7 +10,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import (
+    HTTPRedirectHandler,
+    HTTPSHandler,
+    ProxyHandler,
+    Request,
+    build_opener,
+)
 
 from core.inventory import Node
 from core.system import run, which
@@ -104,7 +110,7 @@ def discover_proxmox(config_path: str | Path | None = None, timeout: float = 15)
     path = Path(config_path) if config_path is not None else DEFAULT_CONFIG
     try:
         config.read(path, encoding="utf-8")
-    except (OSError, configparser.Error) as exc:
+    except (OSError, configparser.Error, UnicodeError) as exc:
         return ProxmoxResult("", error=f"не удалось прочитать {path}: {exc}")
 
     section = config["proxmox"] if config.has_section("proxmox") else {}
@@ -142,6 +148,13 @@ def discover_proxmox(config_path: str | Path | None = None, timeout: float = 15)
     ))
 
 
+class _NoRedirectHandler(HTTPRedirectHandler):
+    """Не следовать редиректам: Authorization с токеном не должен уходить."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        return None
+
+
 def _discover_api(url: str, token_id: str, token_secret: str, ca_file: str,
                   timeout: float) -> ProxmoxResult:
     endpoint = url + "/api2/json/cluster/resources?" + urlencode({"type": "vm"})
@@ -151,8 +164,16 @@ def _discover_api(url: str, token_id: str, token_secret: str, ca_file: str,
     })
     try:
         context = ssl.create_default_context(cafile=ca_file or None)
-        with urlopen(request, timeout=timeout, context=context) as response:
-            payload = json.loads(response.read().decode("utf-8"))
+        opener = build_opener(
+            ProxyHandler({}),
+            HTTPSHandler(context=context),
+            _NoRedirectHandler(),
+        )
+        with opener.open(request, timeout=timeout) as response:
+            raw = response.read(4 * 1024 * 1024 + 1)
+            if len(raw) > 4 * 1024 * 1024:
+                raise ValueError("ответ API Proxmox слишком большой")
+            payload = json.loads(raw.decode("utf-8"))
         if not isinstance(payload, dict) or "data" not in payload:
             raise ValueError("в ответе API отсутствует поле data")
         return ProxmoxResult("API Proxmox", parse_resources(payload["data"]))

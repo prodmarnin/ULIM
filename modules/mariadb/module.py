@@ -8,17 +8,29 @@
 """
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
 from core.system import detect_system
 from core.topology import Conflict
-from modules.base import BaseModule, CheckResult, FileChange, ModulePlan
+from modules.base import BaseModule, CheckResult, CommandAction, FileChange, ModulePlan
 
 HEADER = "# Управляется ULIM (linux-infra-manager). Не редактировать вручную.\n"
+IDENT_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+
+
+def _sql_quote(value: str) -> str:
+    """Экранировать строку для SQL-литерала MariaDB/MySQL."""
+    return value.replace("\\", "\\\\").replace("'", "''")
+
+
+def _sql_ident(value: str) -> str:
+    """Экранировать идентификатор в обратных кавычках."""
+    return value.replace("`", "``")
 
 
 def conf_path() -> str:
     for candidate in ("/etc/my.cnf.d", "/etc/mysql/mariadb.conf.d", "/etc/mysql/conf.d"):
-        from pathlib import Path
-
         if Path(candidate).is_dir():
             return f"{candidate}/ulim.cnf"
     return "/etc/my.cnf.d/ulim.cnf"
@@ -65,13 +77,9 @@ class MariadbModule(BaseModule):
         plan.service_actions = ["enable", "restart"]
         return plan
 
-    def prepare_apply(self, plan: ModulePlan) -> list[FileChange]:
-        """Импорт дампа и создание пользователя БД, если заданы.
-
-        Импорт требует запущенной службы: start_service_before_commands
-        поднимает её до команд. SQL с паролем лежит в файле 0600.
-        """
+    def prepare_apply(self, plan: ModulePlan) -> list:
         files = super().prepare_apply(plan)
+        plan.commands[:] = []
         s = plan.settings
         dump = str(s.get("dump") or "")
         database = str(s.get("database") or "")
@@ -79,11 +87,24 @@ class MariadbModule(BaseModule):
         password = str(s.get("password") or "")
         if not (dump and database):
             return files
+        for label, value in (("database", database), ("user", user)):
+            if value and not IDENT_RE.match(value):
+                plan.warnings.append(
+                    f"Недопустимое имя {label} {value!r}: только буквы, цифры и _"
+                )
+                return files
+        if any(any(ch in value for ch in ("\n", "\r", "\x00", ";"))
+               for value in (password, dump)):
+            plan.warnings.append("Недопустимые символы (перевод строки/;) в пароле или пути дампа")
+            return files
+        if not Path(dump).is_file():
+            plan.warnings.append(f"Дамп {dump} не найден: импорт не выполняется")
+            return files
         plan.start_service_before_commands = True
         client = "mariadb" if self.tool("mariadb") else "mysql"
         plan.commands.append(CommandAction(
             f"создать базу {database}",
-            [client, "-e", f"CREATE DATABASE IF NOT EXISTS `{database}`"],
+            [client, "-e", f"CREATE DATABASE IF NOT EXISTS `{_sql_ident(database)}`"],
         ))
         plan.commands.append(CommandAction(
             f"импортировать {dump} в {database}",
@@ -91,8 +112,10 @@ class MariadbModule(BaseModule):
         ))
         if user and password:
             sql_path = "/etc/ulim/db-user.sql"
-            sql = (f"CREATE USER IF NOT EXISTS '{user}'@'%' IDENTIFIED BY '{password}';\n"
-                   f"GRANT ALL PRIVILEGES ON `{database}`.* TO '{user}'@'%';\n"
+            sql = (f"CREATE USER IF NOT EXISTS '{_sql_quote(user)}'@'%' "
+                   f"IDENTIFIED BY '{_sql_quote(password)}';\n"
+                   f"GRANT ALL PRIVILEGES ON `{_sql_ident(database)}`.* "
+                   f"TO '{_sql_quote(user)}'@'%';\n"
                    "FLUSH PRIVILEGES;\n")
             files.append(FileChange(path=sql_path, content=sql, mode=0o600,
                                     reason="учётная запись для веб-приложения"))
@@ -107,13 +130,30 @@ class MariadbModule(BaseModule):
         s = plan.settings
         if "bind_address" not in s:
             return []
+        try:
+            port = int(s.get("port", 3306))
+        except (TypeError, ValueError):
+            port = 0
+        if not 1 <= port <= 65535:
+            plan.warnings.append(f"Недопустимый порт MariaDB {s.get('port')!r}")
+            return []
+        bind = str(s.get("bind_address") or "127.0.0.1")
+        try:
+            import ipaddress
+
+            ipaddress.ip_address(bind)
+        except ValueError:
+            plan.warnings.append(f"Недопустимый bind-address MariaDB {bind!r}")
+            return []
+        config_path = conf_path()
+        s["config_path"] = config_path
         content = HEADER + f"""[mysqld]
-bind-address = {s['bind_address']}
-port         = {s['port']}
+bind-address = {bind}
+port         = {port}
 skip-networking = 0
 skip-name-resolve
 """
-        return [FileChange(path=s["config_path"], content=content, reason="сетевые параметры MariaDB")]
+        return [FileChange(path=config_path, content=content, reason="сетевые параметры MariaDB")]
 
     def validate_static(self, files: list[FileChange]) -> list[CheckResult]:
         binary = self.tool("mariadbd") or self.tool("mysqld")

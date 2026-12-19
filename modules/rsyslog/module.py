@@ -46,10 +46,19 @@ class RsyslogModule(BaseModule):
         s = plan.settings
         if "port" not in s:
             return []
+        try:
+            port = int(s.get("port"))
+        except (TypeError, ValueError):
+            port = 0
+        if not 1 <= port <= 65535:
+            warning = f"Недопустимый порт rsyslog {s.get('port')!r}: конфиг не формируется"
+            if warning not in plan.warnings:
+                plan.warnings.append(warning)
+            return []
         content = HEADER + f"""module(load="imudp")
-input(type="imudp" port="{s['port']}")
+input(type="imudp" port="{port}")
 module(load="imtcp")
-input(type="imtcp" port="{s['port']}")
+input(type="imtcp" port="{port}")
 
 $template UlRemote,"/var/log/remote/%HOSTNAME%/%PROGRAMNAME%.log"
 *.* action(type="omfile" dynaFile="UlRemote")

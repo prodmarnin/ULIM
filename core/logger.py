@@ -46,10 +46,25 @@ def setup_logging(
     log_file: Path | None = None
     directory = log_dir or DEFAULT_LOG_DIR
     try:
-        directory.mkdir(parents=True, exist_ok=True)
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(directory, 0o700)
+        except OSError:
+            pass
         log_file = directory / f"{datetime.now():%Y%m%d-%H%M%S}-ulim.log"
+        # Создаём файл сразу с 0600 и без следования симлинку; DEBUG-команды
+        # в лог пишем только при --verbose.
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(log_file), flags, 0o600)
+        try:
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        finally:
+            os.close(fd)
         file_handler = logging.FileHandler(log_file, encoding="utf-8")
-        file_handler.setLevel(logging.DEBUG)
+        file_handler.setLevel(logging.DEBUG if verbose else logging.INFO)
         file_handler.setFormatter(formatter)
         logger.addHandler(file_handler)
     except OSError:
@@ -62,6 +77,10 @@ def setup_logging(
 def tail_log(path: Path, lines: int = 30) -> list[str]:
     """Последние строки лога (для экрана «Логи и диагностика»)."""
     try:
-        return path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:]
+        count = max(1, int(lines))
+    except (TypeError, ValueError):
+        count = 30
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").splitlines()[-count:]
     except OSError:
         return []

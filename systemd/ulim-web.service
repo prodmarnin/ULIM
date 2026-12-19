@@ -12,15 +12,21 @@ ExecStart=/usr/bin/python3 "/home/vlad/Рабочий стол/Проекты/li
 Restart=on-failure
 RestartSec=3
 
-# Ограничения: панель только читает систему и пишет свои файлы в домашний каталог.
+# Сервис работает от пользователя vlad (не root): применение модулей и
+# управление службами из панели требуют root (запуск через sudo), терминал
+# выключен без --allow-apply. Защита файлов и сокетов ужесточена.
+UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
+PrivateDevices=yes
 ProtectSystem=full
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 LockPersonality=yes
+CapabilityBoundingSet=
 
 [Install]
 WantedBy=multi-user.target

@@ -17,15 +17,16 @@
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Callable
 
 from core.backup import BackupManager
-from core.configuration_engine import ChangeSet
+from core.configuration_engine import ChangeSet, prepare_changeset
 from core.state import StateStore
-from core.system import detect_system, is_root, run
+from core.system import _redact, detect_system, is_root, run
 from core.validation_engine import ValidationEngine
 from modules.base import CheckResult, FileChange
 
@@ -66,6 +67,23 @@ def _check_to_step(module_id: str, action: str, check: CheckResult) -> Step:
     )
 
 
+def _changeset_signature(cs: ChangeSet) -> str:
+    """Отпечаток реальных действий (файлы/команды/служба) для сверки подтверждения."""
+    digest = hashlib.sha256()
+    for change in cs.files:
+        digest.update(str(change.path).encode("utf-8", "replace"))
+        digest.update(str(change.mode).encode("ascii"))
+        digest.update(str(change.content).encode("utf-8", "replace"))
+    for command in cs.commands:
+        digest.update(str(command.description).encode("utf-8", "replace"))
+        digest.update(repr(tuple(command.argv)).encode("utf-8", "replace"))
+        digest.update(str(command.input_text or "").encode("utf-8", "replace"))
+        digest.update(b"1" if command.detach_tty else b"0")
+    digest.update(repr(tuple(cs.plan.service_actions)).encode("utf-8", "replace"))
+    digest.update(str(cs.module.service or "").encode("utf-8", "replace"))
+    return digest.hexdigest()
+
+
 class DeploymentEngine:
     def __init__(
         self,
@@ -90,7 +108,7 @@ class DeploymentEngine:
     def apply(
         self,
         changesets: list[ChangeSet],
-        confirm: Callable[[str], bool] = lambda text: True,
+        confirm: Callable[[str], bool] | None = None,
     ) -> DeploymentResult:
         result = DeploymentResult(ok=True, dry_run=self.dry_run)
         if not changesets:
@@ -105,6 +123,15 @@ class DeploymentEngine:
             result.ok = False
             result.messages.append("критические конфликты, применение отменено: " + "; ".join(blockers))
             return result
+        if not self.dry_run and not is_root():
+            result.ok = False
+            result.messages.append("для применения изменений нужен root (sudo)")
+            return result
+        # Предпросмотр: prepare_apply может добавить файлы/команды (users,
+        # sssd, mariadb, ca...). Показываем их до подтверждения.
+        for cs in changesets:
+            if not cs.prepared:
+                prepare_changeset(cs)
         system = detect_system()
         service_modules = sorted({cs.module_id for cs in changesets if cs.module.service})
         if not self.dry_run and service_modules and not system.initialized_systemd:
@@ -116,14 +143,13 @@ class DeploymentEngine:
             )
             return result
         summary = "\n\n".join(cs.summary() for cs in changesets)
-        if not self.dry_run and not confirm(summary):
-            result.ok = False
-            result.messages.append("отменено пользователем")
-            return result
-        if not self.dry_run and not is_root():
-            result.ok = False
-            result.messages.append("для применения изменений нужен root (sudo)")
-            return result
+        confirmed_signatures = {cs.module_id: _changeset_signature(cs) for cs in changesets}
+        if not self.dry_run:
+            # Fail-closed: без обработчика подтверждения не применяем.
+            if confirm is None or not confirm(summary):
+                result.ok = False
+                result.messages.append("отменено пользователем")
+                return result
 
         self._journal_commands.clear()
         self._journal_services.clear()
@@ -135,12 +161,25 @@ class DeploymentEngine:
 
         try:
             for cs in changesets:
-                self._apply_one(cs, result, system)
+                self._apply_one(
+                    cs, result, system,
+                    confirm=confirm,
+                    confirmed_signature=confirmed_signatures.get(cs.module_id, ""),
+                )
         except _TransactionError as exc:
             result.ok = False
             result.messages.append(str(exc))
             if self.auto_rollback and not self.dry_run:
                 self._rollback(result)
+        except (KeyboardInterrupt, SystemExit):
+            # Прерывание пользователем (Ctrl-C) тоже должно откатывать
+            # частично применённую транзакцию.
+            log.warning("применение прервано пользователем — откат")
+            result.ok = False
+            result.messages.append("применение прервано пользователем")
+            if self.auto_rollback and not self.dry_run:
+                self._rollback(result)
+            raise
         except Exception as exc:
             # Ошибка неожиданного типа (например, исключение из prepare_apply
             # или записи журнала) тоже является провалом транзакции.
@@ -163,7 +202,9 @@ class DeploymentEngine:
         return result
 
     # ------------------------------------------------------------------
-    def _apply_one(self, cs: ChangeSet, result: DeploymentResult, system=None) -> None:
+    def _apply_one(self, cs: ChangeSet, result: DeploymentResult, system=None,
+                   confirm: Callable[[str], bool] | None = None,
+                   confirmed_signature: str = "") -> None:
         module = cs.module
         mid = module.id
 
@@ -190,8 +231,23 @@ class DeploymentEngine:
                     raise _TransactionError(f"{mid}: не удалось установить пакеты: {' '.join(missing)}")
 
         # 3. prepare_apply: то, что возможно только после установки
+        commands_before = list(cs.commands)
+        plan_commands_before = list(cs.plan.commands)
         files: list[FileChange] = module.prepare_apply(cs.plan)
+        # prepare_apply может переприсвоить plan.files/plan.commands — движок
+        # обязан работать с актуальными объектами, а не со старыми списками.
+        # Но если вызывающий код передал собственный cs.commands, не затираем.
+        cs.files = files
         cs.plan.files = files
+        if commands_before == plan_commands_before:
+            cs.commands = cs.plan.commands
+        if (not self.dry_run and confirm is not None
+                and confirmed_signature
+                and _changeset_signature(cs) != confirmed_signature):
+            # После установки пакетов prepare_apply добавил новые действия —
+            # показываем их и спрашиваем подтверждение ещё раз.
+            if not confirm(cs.summary()):
+                raise _TransactionError(f"{mid}: отменено пользователем после установки пакетов")
         if not self.dry_run and module.service and system is not None and not system.initialized_systemd:
             # Часть модулей узнаёт имя юнита только в prepare_apply (после
             # установки пакета): не даём дойти до записи файлов и systemctl.
@@ -248,11 +304,30 @@ class DeploymentEngine:
         # 5. команды
         commands_ran = False
         for command in cs.commands:
+            # check_argv — идемпотентность: если проверка уже проходит,
+            # команду не выполняем (иначе повторный apply ломается/откатывает).
+            if command.check_argv:
+                try:
+                    check_out = run(command.check_argv, timeout=15)
+                    already_done = check_out.returncode == 0
+                except Exception:
+                    already_done = False
+                if already_done:
+                    result.steps.append(Step(
+                        mid, "command", command.description, True,
+                        "уже выполнено (проверка пройдена)",
+                    ))
+                    continue
             commands_ran = True
             if self.dry_run:
                 result.steps.append(Step(mid, "command", command.description, True, "dry-run"))
                 continue
-            out = run(command.argv, timeout=60)
+            kwargs = {"timeout": 60}
+            if command.input_text is not None:
+                kwargs["input_text"] = command.input_text
+            if command.detach_tty:
+                kwargs["start_new_session"] = True
+            out = run(command.argv, **kwargs)
             ok = out.returncode == 0
             result.steps.append(Step(mid, "command", command.description, ok,
                                      (out.stdout + out.stderr).strip()[:500]))
@@ -383,9 +458,15 @@ class DeploymentEngine:
                 try:
                     out = run(argv, timeout=60)
                     if out.returncode != 0:
-                        errors.append(f"обратная команда {' '.join(argv)}: {(out.stdout + out.stderr).strip()}")
+                        errors.append(
+                            f"обратная команда {' '.join(_redact(argv))}: "
+                            f"{(out.stdout + out.stderr).strip()}"
+                        )
                 except Exception as exc:
-                    errors.append(f"обратная команда {' '.join(argv)}: {type(exc).__name__}: {exc}")
+                    errors.append(
+                        f"обратная команда {' '.join(_redact(argv))}: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
         for unit, was_active, needs_disable in reversed(self._journal_services):
             try:
                 if was_active:

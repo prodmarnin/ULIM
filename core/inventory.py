@@ -20,7 +20,7 @@ from __future__ import annotations
 import configparser
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 log = logging.getLogger("ulim.inventory")
@@ -35,7 +35,7 @@ class Node:
     user: str = "root"
     port: int = 22
     key: str = ""
-    password: str = ""
+    password: str = field(default="", repr=False)
     become: bool = False
 
     @property

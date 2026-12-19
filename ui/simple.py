@@ -127,13 +127,13 @@ def _apply(module_id) -> None:
     if _ask(f"Применить {module_id}? [y/N] ").lower() not in ("y", "д", "yes"):
         print("Отменено.")
         return
-    engine = DeploymentEngine(BackupManager(), ValidationEngine(), StateStore().load())
+    engine = DeploymentEngine(BackupManager(), ValidationEngine(), StateStore().load(), dry_run=False)
     result = engine.apply(changesets, confirm=lambda _text: True)
     print(f"\nИтог: {'OK' if result.ok else 'FAIL'}"
           + (" (откат выполнен)" if result.rolled_back else ""))
     for step in result.steps:
         if not step.ok:
-            print(f"  FAIL {step.kind} {step.name}: {step.detail}")
+            print(f"  FAIL {step.action} {step.target}: {step.detail}")
 
 
 def _health() -> None:

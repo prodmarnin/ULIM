@@ -12,9 +12,19 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import re
+import tempfile
 from pathlib import Path
 
 OVERRIDE_ENV = "ULIM_NETWORK_FILE"
+IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,15}$")
+
+
+def valid_iface(name: str) -> bool:
+    """Допустимое имя сетевого интерфейса Linux (ASCII, IFNAMSIZ-1)."""
+    if not name or name in (".", "..") or name.startswith("-"):
+        return False
+    return bool(IFACE_RE.match(name))
 
 
 def override_path(root: Path | None = None) -> Path:
@@ -44,26 +54,41 @@ def load_overrides(path: Path) -> dict[str, str]:
     """Прочитать заданную сеть; битые записи пропускаются."""
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return {}
     if not isinstance(data, dict):
         return {}
     result: dict[str, str] = {}
     for iface, value in data.items():
+        name = str(iface)
+        if not valid_iface(name):
+            continue
         try:
-            result[str(iface)] = normalize_cidr(str(value))
+            result[name] = normalize_cidr(str(value))
         except ValueError:
             continue
     return result
 
 
 def save_overrides(path: Path, overrides: dict[str, str]) -> None:
+    """Атомарно сохранить заданную сеть (без следования по symlink пути)."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(overrides, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    data = json.dumps(overrides, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def apply_overrides(snapshot, overrides: dict[str, str]) -> list[str]:

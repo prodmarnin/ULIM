@@ -88,7 +88,9 @@ class BackupManager:
 
     def __init__(self, root: Path | None = None, stamp: str | None = None):
         self.root = root or Path(os.environ.get("ULIM_BACKUP_DIR", "/var/backups/ulim"))
-        self.stamp = stamp or datetime.now().strftime("%Y%m%d-%H%M%S")
+        self.stamp = stamp or (
+            datetime.now().strftime("%Y%m%d-%H%M%S-%f") + "-" + uuid.uuid4().hex[:6]
+        )
         self.backup_set = BackupSet(directory=self.root / self.stamp)
 
     def begin(self) -> None:
@@ -167,6 +169,8 @@ class BackupManager:
                 try:
                     current = dest.stat().st_mode & 0o7777
                     if current != mode:
+                        # Сохраняем копию до chmod, чтобы откат вернул права.
+                        self.backup(dest)
                         os.chmod(dest, mode)
                         log.info("права %s: %04o → %04o", dest, current, mode)
                 except OSError as exc:
@@ -176,6 +180,9 @@ class BackupManager:
             old_stat = dest.stat()
         self.backup(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
+        temp_xattrs = {}
+        if old_stat is not None:
+            temp_xattrs = self._read_xattrs(dest)
         fd, tmp = tempfile.mkstemp(prefix=f".{dest.name}.", dir=str(dest.parent))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -189,6 +196,7 @@ class BackupManager:
                     os.chown(tmp, old_stat.st_uid, old_stat.st_gid)
                 except OSError:
                     pass
+                self._write_xattrs(tmp, temp_xattrs)
             os.chmod(tmp, mode)
             os.replace(tmp, dest)
             dir_fd = os.open(dest.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
@@ -202,17 +210,45 @@ class BackupManager:
         log.info("записано: %s (%04o)", dest, mode)
         return True
 
+    @staticmethod
+    def _read_xattrs(path: Path) -> dict[str, bytes]:
+        """Расширенные атрибуты (включая SELinux-контекст и ACL)."""
+        values: dict[str, bytes] = {}
+        try:
+            names = os.listxattr(path)
+        except (OSError, AttributeError):
+            return values
+        for name in names:
+            try:
+                values[name] = os.getxattr(path, name)
+            except OSError:
+                continue
+        return values
+
+    @staticmethod
+    def _write_xattrs(path: str | Path, values: dict[str, bytes]) -> None:
+        for name, value in values.items():
+            try:
+                os.setxattr(path, name, value)
+            except OSError:
+                continue
+
     # -- откат -------------------------------------------------------
     def restore_all(self) -> list[str]:
         """Вернуть все файлы набора к исходному состоянию. Возвращает ошибки."""
         errors: list[str] = []
         for entry in reversed(self.backup_set.entries):
+            tmp = ""
             try:
                 if not entry.existed:
                     Path(entry.original).unlink(missing_ok=True)
                     continue
                 src = Path(entry.backup)
                 dest = Path(entry.original)
+                if src.is_file() and entry.sha256:
+                    if not src.is_file() or sha256_file(src) != entry.sha256:
+                        errors.append(f"{entry.original}: контрольная сумма копии не совпадает")
+                        continue
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 if src.is_dir():
                     # backup() складывает каталоги через copytree, поэтому откат
@@ -220,11 +256,27 @@ class BackupManager:
                     # Каталог возвращаем точно: copytree поверх не удаляет
                     # файлы, созданные после бэкапа, а откат обязан вернуть
                     # исходное состояние.
-                    if dest.exists():
+                    if dest.is_symlink() or dest.is_file():
+                        dest.unlink()
+                    elif dest.exists():
                         shutil.rmtree(dest)
                     shutil.copytree(src, dest)
                 else:
-                    shutil.copy2(src, dest)
+                    # Атомарная замена: не следуем по symlink, если dest
+                    # подменили ссылкой в момент отката.
+                    fd, tmp = tempfile.mkstemp(prefix=f".{dest.name}.", dir=str(dest.parent))
+                    os.close(fd)
+                    shutil.copy2(src, tmp)
+                    if entry.uid is not None and entry.gid is not None:
+                        try:
+                            os.chown(tmp, entry.uid, entry.gid)
+                        except OSError:
+                            pass
+                    if entry.mode is not None:
+                        os.chmod(tmp, entry.mode)
+                    os.replace(tmp, dest)
+                    tmp = ""
+                    continue
                 if entry.uid is not None and entry.gid is not None:
                     try:
                         os.chown(dest, entry.uid, entry.gid)
@@ -235,6 +287,12 @@ class BackupManager:
             except OSError as exc:  # откат не должен падать на полпути
                 errors.append(f"{entry.original}: {exc}")
                 log.error("откат %s: %s", entry.original, exc)
+            finally:
+                if tmp and os.path.exists(tmp):
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
         return errors
 
     def save(self) -> Path:

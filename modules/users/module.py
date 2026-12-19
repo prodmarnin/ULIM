@@ -161,6 +161,8 @@ class UsersModule(BaseModule):
         plan.commands.clear()
         for account in accounts:
             name = account["name"]
+            existed = self.run(["id", name], timeout=5).returncode == 0
+            old_hash = self._shadow_hash(name) if existed else ""
             argv = ["useradd", "-m", "-s", shell]
             if account["uid"]:
                 argv += ["-u", str(account["uid"])]
@@ -183,12 +185,32 @@ class UsersModule(BaseModule):
                         "(нужен openssl: openssl passwd -6 -stdin)",
                     )
                     continue
+                # Хэш передаём через stdin (chpasswd -e), а не аргументом.
+                # Для существующего пользователя сохраняем прежний хэш для отката.
+                rollback = []
+                if existed and old_hash:
+                    rollback = ["usermod", "-p", old_hash, name]
                 plan.commands.append(CommandAction(
                     f"задать пароль {name}",
-                    ["usermod", "-p", hashed, name],
-                    rollback_argv=["usermod", "-p", "!", name],
+                    ["chpasswd", "-e"],
+                    rollback_argv=rollback,
+                    input_text=f"{name}:{hashed}\n",
                 ))
         return self.render(plan)
+
+    def _shadow_hash(self, name: str) -> str:
+        """Текущий хэш пароля из /etc/shadow (для отката изменения пароля)."""
+        out = self.run(["getent", "shadow", name], timeout=5)
+        if out.returncode != 0 or not out.stdout:
+            return ""
+        parts = out.stdout.strip().split(":", 2)
+        if len(parts) < 2:
+            return ""
+        value = parts[1]
+        # Хэш не должен содержать переводов строк/двоеточий (защита argv).
+        if not value or any(ch in value for ch in ("\n", "\r", ":", "\x00")):
+            return ""
+        return value
 
     def _hash_password(self, password: str) -> str:
         """SHA-512 хэш через stdin; пустая строка при ошибке/нет openssl."""

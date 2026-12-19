@@ -94,12 +94,18 @@ class UfwModule(BaseModule):
 
     @staticmethod
     def _rule_exists(port: int, proto: str) -> bool:
+        import re
+
         from core.system import run
 
         out = run(["ufw", "status"], timeout=10)
         if out.returncode != 0:
             return False
-        return f"{port}/{proto}" in out.stdout or f"{port} " in out.stdout
+        pattern = re.compile(
+            rf"^(?:\[ *\d+\] *)?{int(port)}/{re.escape(proto)}\b|^\s*{int(port)}(?:\s|$)",
+            re.MULTILINE,
+        )
+        return bool(pattern.search(out.stdout or ""))
 
     def render(self, plan: ModulePlan) -> list[FileChange]:
         # ufw настраивается командами (ufw allow/enable), а не файлами:
@@ -115,14 +121,22 @@ class UfwModule(BaseModule):
 
         results = []
         out = run(["ufw", "status", "verbose"], timeout=10)
-        active = out.returncode == 0 and "Status: active" in out.stdout
+        detail = (out.stdout or out.stderr).strip()
+        active = out.returncode == 0 and "Status: active" in (out.stdout or "")
         results.append(CheckResult("ufw активен", active,
-                                   (out.stdout or out.stderr).strip().splitlines()[0] if (out.stdout or out.stderr) else ""))
+                                   detail.splitlines()[0] if detail else ""))
         if active and plan:
-            status = out.stdout
+            import re
+
+            status = out.stdout or ""
             for item in plan.settings.get("allowed", []):
                 rule = f"{item['port']}/{item['proto']}"
-                if rule not in status and f"{item['port']} " not in status:
+                found = re.search(
+                    rf"^(?:\[ *\d+\] *)?{int(item['port'])}/{re.escape(str(item['proto']))}\b"
+                    rf"|^\s*{int(item['port'])}(?:\s|$)",
+                    status, re.MULTILINE,
+                )
+                if not found:
                     results.append(CheckResult(f"правило {rule}", False, "нет в ufw status"))
         out2 = run(["systemctl", "is-active", "firewalld"], timeout=5)
         if out2.returncode == 0 and out2.stdout.strip() == "active":

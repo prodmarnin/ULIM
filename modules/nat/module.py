@@ -28,6 +28,14 @@ def _valid_zone_name(value: str) -> bool:
     return bool(value) and all(char.isalnum() or char in "_.:-" for char in value)
 
 
+def _parse_port(value) -> int | None:  # noqa: ANN001
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if 1 <= number <= 65535 else None
+
+
 class NatModule(BaseModule):
     id = "nat"
     title = "NAT / forwarding"
@@ -131,7 +139,17 @@ class NatModule(BaseModule):
         result = []
         for item in items:
             if isinstance(item, dict):
-                result.append(item)
+                to_addr = str(item.get("to_addr") or "")
+                port = _parse_port(item.get("port"))
+                to_port = _parse_port(item.get("to_port")) or port
+                proto = str(item.get("proto") or "tcp")
+                if port is None or to_port is None or proto not in ("tcp", "udp"):
+                    continue
+                try:
+                    ipaddress.ip_address(to_addr)
+                except ValueError:
+                    continue
+                result.append({"port": port, "to_addr": to_addr, "to_port": to_port, "proto": proto})
                 continue
             parts = str(item).split(":")
             if len(parts) < 2:
@@ -145,6 +163,10 @@ class NatModule(BaseModule):
             proto = parts[3] if len(parts) > 3 and parts[3] in ("tcp", "udp") else "tcp"
             if not 0 < port < 65536 or not 0 < to_port < 65536 or not to_addr:
                 continue
+            try:
+                ipaddress.ip_address(to_addr)
+            except ValueError:
+                continue
             result.append({"port": port, "to_addr": to_addr, "to_port": to_port, "proto": proto})
         return result
 
@@ -154,6 +176,8 @@ class NatModule(BaseModule):
         commands = []
         if plan.settings.get("firewalld"):
             zone = str(plan.settings.get("zone", "public"))
+            if not _valid_zone_name(zone):
+                zone = "public"
             if not plan.settings.get("masquerade_runtime", False):
                 commands.append(CommandAction(
                     "включить runtime masquerade",
@@ -210,7 +234,16 @@ class NatModule(BaseModule):
         if not s.get("firewalld"):
             lines = [HEADER.rstrip(), "table inet ulim_nat {", "  chain postrouting {",
                      "    type nat hook postrouting priority srcnat; policy accept;"]
-            for network in s["networks"]:
+            valid_networks = []
+            raw_networks = s.get("networks") if isinstance(s.get("networks"), list) else []
+            for raw in raw_networks:
+                try:
+                    net = ipaddress.ip_network(str(raw), strict=False)
+                except ValueError:
+                    continue
+                if net.version == 4:
+                    valid_networks.append(str(net))
+            for network in valid_networks:
                 lines.append(f"    ip saddr {network} masquerade")
             lines += ["  }"]
             forwards = self._parse_forward(s.get("forward_ports"))

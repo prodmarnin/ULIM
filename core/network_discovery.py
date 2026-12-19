@@ -196,32 +196,55 @@ def parse_addr_json(text: str) -> list[Interface]:
         data = json.loads(text or "[]")
     except json.JSONDecodeError:
         return []
+    if not isinstance(data, list):
+        return []
     result = []
     for item in data:
+        if not isinstance(item, dict):
+            continue
         name = item.get("ifname", "")
-        if not name:
+        if not isinstance(name, str) or not name:
             continue
         ips = []
-        for a in item.get("addr_info", []):
+        raw_addrs = item.get("addr_info") or []
+        if not isinstance(raw_addrs, list):
+            raw_addrs = []
+        for a in raw_addrs:
+            if not isinstance(a, dict):
+                continue
             fam = a.get("family", "")
             if fam not in ("inet", "inet6"):
                 continue
+            local = a.get("local", "")
+            if not isinstance(local, str) or not local:
+                continue
+            try:
+                prefix = int(a.get("prefixlen", 0))
+                parsed = ipaddress.ip_interface(f"{local}/{prefix}")
+            except (TypeError, ValueError):
+                continue
+            if parsed.version != (4 if fam == "inet" else 6):
+                continue
             ips.append(
                 IpAddr(
-                    address=a.get("local", ""),
-                    prefix=int(a.get("prefixlen", 0)),
+                    address=local,
+                    prefix=prefix,
                     family=4 if fam == "inet" else 6,
-                    scope=a.get("scope", "global"),
+                    scope=str(a.get("scope", "global") or "global"),
                     dynamic=bool(a.get("dynamic", False)),
                     secondary=bool(a.get("secondary", False)),
                 )
             )
+        try:
+            mtu = int(item.get("mtu", 0) or 0)
+        except (TypeError, ValueError):
+            mtu = 0
         result.append(
             Interface(
                 name=name,
-                state=item.get("operstate", "UNKNOWN"),
-                mac=item.get("address", ""),
-                mtu=int(item.get("mtu", 0) or 0),
+                state=str(item.get("operstate", "UNKNOWN") or "UNKNOWN"),
+                mac=str(item.get("address", "") or ""),
+                mtu=mtu,
                 ips=ips,
             )
         )
@@ -234,13 +257,17 @@ def parse_link_json(text: str) -> dict[str, dict]:
         data = json.loads(text or "[]")
     except json.JSONDecodeError:
         return {}
+    if not isinstance(data, list):
+        return {}
     info = {}
     for item in data:
-        name = item.get("ifname", "")
-        if not name:
+        if not isinstance(item, dict):
             continue
-        linkinfo = item.get("linkinfo") or {}
-        info_data = linkinfo.get("info_data") or {}
+        name = item.get("ifname", "")
+        if not isinstance(name, str) or not name:
+            continue
+        linkinfo = item.get("linkinfo") if isinstance(item.get("linkinfo"), dict) else {}
+        info_data = linkinfo.get("info_data") if isinstance(linkinfo.get("info_data"), dict) else {}
         link_type = item.get("link_type", "")
         info_kind = linkinfo.get("info_kind", "")
         parent = info_data.get("parent") or item.get("parentdev")
@@ -327,14 +354,18 @@ def parse_route_json(text: str, family: int = 4) -> list[Route]:
         data = json.loads(text or "[]")
     except json.JSONDecodeError:
         return []
+    if not isinstance(data, list):
+        return []
     routes = []
     for item in data:
+        if not isinstance(item, dict):
+            continue
         routes.append(
             Route(
                 dst=item.get("dst", "default"),
                 gateway=item.get("gateway"),
                 dev=item.get("dev"),
-                metric=item.get("metric"),
+                metric=item.get("metric") if isinstance(item.get("metric"), int) else None,
                 protocol=item.get("protocol"),
                 table=str(item.get("table", "main")),
                 prefsrc=item.get("prefsrc"),
@@ -350,18 +381,22 @@ def parse_neigh_json(text: str) -> list[Neighbour]:
         data = json.loads(text or "[]")
     except json.JSONDecodeError:
         return []
+    if not isinstance(data, list):
+        return []
     result = []
     for item in data:
+        if not isinstance(item, dict):
+            continue
         dst = item.get("dst", "")
-        if not dst:
+        if not isinstance(dst, str) or not dst:
             continue
         states = item.get("state", [])
         state = ",".join(states) if isinstance(states, list) else str(states)
         result.append(
             Neighbour(
                 address=dst,
-                dev=item.get("dev", ""),
-                mac=item.get("lladdr", ""),
+                dev=str(item.get("dev", "") or ""),
+                mac=str(item.get("lladdr", "") or ""),
                 state=state,
             )
         )

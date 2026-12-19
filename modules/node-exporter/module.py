@@ -33,7 +33,8 @@ class NodeExporterModule(BaseModule):
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
         plan = ModulePlan(self.id, self.title)
         owner = view.port_owner(9100, "tcp")
-        if owner and owner != "node_exporter":
+        if owner and owner not in ("node_exporter", "prometheus-node-exporter",
+                                   "prometheus-node_exporter"):
             plan.conflicts.append(Conflict(
                 "port-conflict", "critical", f"tcp/9100 занят ({owner})",
             ))

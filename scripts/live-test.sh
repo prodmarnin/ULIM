@@ -32,6 +32,17 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 STAMP=$(date +%Y%m%d-%H%M%S)
 REPORT="$ROOT/docs/live-test-$STAMP.md"
 LOG_DIR="$ROOT/docs/live-test-$STAMP"
+umask 077
+
+# Значения подставляются в строку remote-shell: запрещаем кавычки/метасимволы.
+case "$REMOTE_DIR" in
+    /tmp/*) ;;
+    *) echo "ULIM_REMOTE_DIR должен начинаться с /tmp/: $REMOTE_DIR" >&2; exit 2 ;;
+esac
+case "$REMOTE_DIR" in
+    *"'"*|*'"'*|*';'*|*'$'*|*'`'*|*' '*|*'\n'*)
+        echo "ULIM_REMOTE_DIR содержит недопустимые символы" >&2; exit 2 ;;
+esac
 
 SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -p "$PORT")
 if [ -n "$KEY" ]; then
@@ -52,8 +63,10 @@ verdict() {
 
 echo "копирую проект на $HOST:$REMOTE_DIR"
 tar czf - -C "$ROOT" --exclude=.git --exclude=__pycache__ --exclude='*.pyc' \
-    --exclude=conf/inventory.conf . \
-    | remote "mkdir -p '$REMOTE_DIR' && tar xzf - -C '$REMOTE_DIR' && chmod +x '$REMOTE_DIR/bin/ulim'"
+    --exclude=conf/inventory.conf --exclude=conf/proxmox.conf \
+    --exclude=conf/network.json --exclude='.env*' \
+    --exclude=conf/'*.local' . \
+    | remote "umask 077 && mkdir -p '$REMOTE_DIR' && tar xzf - -C '$REMOTE_DIR' && chmod +x '$REMOTE_DIR/bin/ulim'"
 
 if [ "$#" -gt 0 ]; then
     MODULES=("$@")
@@ -80,6 +93,10 @@ excluded() {
 
 fails=0
 for m in "${MODULES[@]}"; do
+    if ! [[ "$m" =~ ^[a-z0-9-]+$ ]]; then
+        echo "| $m | SKIP | - | - | недопустимое имя модуля |" >>"$REPORT"
+        continue
+    fi
     if excluded "$m"; then
         echo "| $m | SKIP | - | - | исключён |" >>"$REPORT"
         continue

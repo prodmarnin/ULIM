@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import glob
+import re
 from pathlib import Path
 import pwd
 
@@ -112,12 +113,22 @@ class PhpFpmModule(BaseModule):
         s = plan.settings
         if "listen" not in s:
             return []
+        listen = str(s.get("listen") or "").strip()
+        user = str(s.get("user") or "nobody").strip()
+        if (not re.fullmatch(r"(?:127\.0\.0\.1:\d{1,5}|/run/[A-Za-z0-9._/-]+)", listen)
+                or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user)):
+            warning = f"Недопустимые listen/user PHP-FPM ({listen!r}, {user!r})"
+            if warning not in plan.warnings:
+                plan.warnings.append(warning)
+            return []
+        config = f"{pool_dir()}/ulim.conf"
+        s["config"] = config
         content = HEADER + f"""[ulim]
-user = {s['user']}
-group = {s['user']}
-listen = {s['listen']}
-listen.owner = {s['user']}
-listen.group = {s['user']}
+user = {user}
+group = {user}
+listen = {listen}
+listen.owner = {user}
+listen.group = {user}
 listen.mode = 0660
 pm = dynamic
 pm.max_children = 5
@@ -125,7 +136,7 @@ pm.start_servers = 2
 pm.min_spare_servers = 1
 pm.max_spare_servers = 3
 """
-        return [FileChange(path=s["config"], content=content, reason="пул PHP-FPM")]
+        return [FileChange(path=config, content=content, reason="пул PHP-FPM")]
 
     def validate_static(self, files: list[FileChange]) -> list[CheckResult]:
         binary = fpm_binary()
@@ -156,9 +167,13 @@ pm.max_spare_servers = 3
         listen = ((plan.settings.get("listen") if plan else None) or "127.0.0.1:9000")
         if listen.startswith("unix:"):
             listen = listen[5:]
-        if "/" in listen:
+        if listen.startswith("/"):
             results.append(CheckResult(f"сокет {listen}", Path(listen).exists(), "существует" if Path(listen).exists() else "нет"))
         else:
-            port = int(listen.rsplit(":", 1)[-1])
-            results.append(validator.tcp_port(port))
+            try:
+                port = int(listen.rsplit(":", 1)[-1])
+            except ValueError:
+                port = 0
+            if port:
+                results.append(validator.tcp_port(port))
         return results

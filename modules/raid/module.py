@@ -163,12 +163,29 @@ class RaidModule(BaseModule):
             rollback_argv=["mdadm", "--stop", MD_DEV],
         )]
         mountpoint = str(plan.settings.get("mountpoint") or "").strip()
-        fs = str(plan.settings.get("fs") or "ext4")
+        fs = str(plan.settings.get("fs") or "ext4").strip()
+        if mountpoint and (not mountpoint.startswith("/") or mountpoint == "/"
+                           or ".." in mountpoint or any(ch.isspace() for ch in mountpoint)):
+            plan.conflicts.append(Conflict(
+                "invalid-mountpoint", "critical",
+                f"Недопустимая точка монтирования RAID {mountpoint!r}",
+            ))
+            return []
+        if fs not in ("ext4", "xfs", "btrfs", "vfat"):
+            plan.conflicts.append(Conflict(
+                "invalid-fs", "critical",
+                f"Недопустимая файловая система RAID {fs!r}",
+            ))
+            return []
         if mountpoint:
             # blkid: код 0 = ФС уже есть, значит форматирование пропускается
             commands.append(CommandAction(
                 f"создать ФС {fs} на {MD_DEV}", [f"mkfs.{fs}", "-F", MD_DEV],
                 check_argv=["blkid", MD_DEV],
+            ))
+            commands.append(CommandAction(
+                f"создать точку монтирования {mountpoint}", ["mkdir", "-p", mountpoint],
+                check_argv=["test", "-d", mountpoint],
             ))
             commands.append(CommandAction(
                 f"смонтировать {MD_DEV} в {mountpoint}", ["mount", MD_DEV, mountpoint],
@@ -180,8 +197,11 @@ class RaidModule(BaseModule):
     def render(self, plan: ModulePlan) -> list:
         """Строка fstab для автоматического монтирования массива."""
         mountpoint = str(plan.settings.get("mountpoint") or "").strip()
-        fs = str(plan.settings.get("fs") or "ext4")
-        if not mountpoint or not plan.commands:
+        fs = str(plan.settings.get("fs") or "ext4").strip()
+        if (not mountpoint or not plan.commands
+                or not mountpoint.startswith("/") or mountpoint == "/"
+                or ".." in mountpoint or any(ch.isspace() for ch in mountpoint)
+                or fs not in ("ext4", "xfs", "btrfs", "vfat")):
             return []
         from modules.base import FileChange, read_text
 
@@ -215,6 +235,7 @@ class RaidModule(BaseModule):
                                        "смонтировано" if mp.returncode == 0 else "не смонтировано"))
         if self.tool("mdadm") and arrays:
             out = self.run(["mdadm", "--detail", MD_DEV])
-            results.append(CheckResult(f"mdadm --detail {MD_DEV}", out.returncode == 0,
-                                       (out.stdout or out.stderr).strip().splitlines()[0] if (out.stdout or out.stderr) else ""))
+            detail = (out.stdout or out.stderr).strip()
+            first = detail.splitlines()[0] if detail else ""
+            results.append(CheckResult(f"mdadm --detail {MD_DEV}", out.returncode == 0, first))
         return results

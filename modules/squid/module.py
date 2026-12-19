@@ -37,7 +37,7 @@ class SquidModule(BaseModule):
             plan.conflicts.append(Conflict(
                 "port-conflict", "critical", f"tcp/{PORT} занят ({owner})",
             ))
-        networks = [str(net) for net in view.used_networks() if net.version == 4]
+        networks = view.lan_networks()
         plan.settings["networks"] = networks
         plan.settings["port"] = PORT
         plan.notes.append(f"Прокси: tcp/{PORT}")

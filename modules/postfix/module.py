@@ -55,23 +55,50 @@ class PostfixModule(BaseModule):
             "inet_interfaces": "all",
             "mynetworks": mynetworks.strip(),
         }
+        plan.commands[:] = []
         plan.settings.update(desired)
         plan.notes.append(f"Имя сервера: {hostname}, домен {domain}")
         plan.notes.append(f"mynetworks: {mynetworks.strip()}")
         plan.warnings.append("inet_interfaces=all открывает SMTP на всех интерфейсах")
-        have_postconf = self.tool("postconf") is not None
-        if not have_postconf:
-            plan.notes.append("postconf появится после установки пакета: команды выполнятся в той же транзакции")
-        for key, value in desired.items():
-            old = run(["postconf", "-h", key], timeout=10).stdout.strip() if have_postconf else ""
-            if old == value:
-                continue
-            plan.commands.append(CommandAction(
-                f"postconf -e {key}={value}", ["postconf", "-e", f"{key} = {value}"],
-                rollback_argv=["postconf", "-e", f"{key} = {old}"] if old else [],
-            ))
+        plan.commands[:] = self._build_commands(plan)
         plan.service_actions = ["enable", "restart"]
         return plan
+
+    def _build_commands(self, plan: ModulePlan) -> list[CommandAction]:
+        desired = {
+            "myhostname": plan.settings.get("myhostname", ""),
+            "mydomain": plan.settings.get("mydomain", ""),
+            "myorigin": plan.settings.get("myorigin", "$myhostname"),
+            "inet_interfaces": plan.settings.get("inet_interfaces", "all"),
+            "mynetworks": plan.settings.get("mynetworks", "127.0.0.0/8"),
+        }
+        commands: list[CommandAction] = []
+        have_postconf = self.tool("postconf") is not None
+        for key, value in desired.items():
+            if any(ch in str(value) for ch in ("\n", "\r", "\x00")):
+                plan.warnings.append(f"Недопустимое значение postfix {key}: перевод строки")
+                continue
+            old = ""
+            if have_postconf:
+                old = run(["postconf", "-h", key], timeout=10).stdout.strip()
+                if old == value:
+                    continue
+            rollback = (
+                ["postconf", "-e", f"{key} = {old}"] if old
+                else ["postconf", "-X", key]
+            )
+            commands.append(CommandAction(
+                f"postconf -e {key}={value}", ["postconf", "-e", f"{key} = {value}"],
+                rollback_argv=rollback,
+            ))
+        return commands
+
+    def prepare_apply(self, plan: ModulePlan) -> list:
+        # после установки пакета postconf уже доступен: пересобираем команды,
+        # чтобы сохранить старые значения для отката
+        plan.commands[:] = self._build_commands(plan)
+        plan.service_actions = ["enable", "restart"]
+        return super().prepare_apply(plan)
 
     def render(self, plan: ModulePlan) -> list:
         # main.cf правится postconf (команды с откатом). Но master.cf в ALT
@@ -100,4 +127,9 @@ class PostfixModule(BaseModule):
         from core.validation_engine import ValidationEngine
 
         validator = ValidationEngine()
-        return [validator.service("postfix"), validator.tcp_port(25)]
+        results = [validator.service("postfix"), validator.tcp_port(25)]
+        if self.tool("postfix"):
+            out = self.run(["postfix", "check"], timeout=15)
+            detail = (out.stdout or out.stderr).strip()
+            results.append(CheckResult("postfix check", out.returncode == 0, detail[-300:]))
+        return results

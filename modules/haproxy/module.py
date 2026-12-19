@@ -70,12 +70,22 @@ class HaproxyModule(BaseModule):
         s = plan.settings
         if "frontend_port" not in s:
             return []
+        try:
+            frontend_port = int(s.get("frontend_port"))
+            backend_port = int(s.get("backend_port"))
+        except (TypeError, ValueError):
+            frontend_port = backend_port = 0
+        if not (1 <= frontend_port <= 65535 and 1 <= backend_port <= 65535):
+            warning = f"Недопустимые порты HAProxy {s.get('frontend_port')!r}/{s.get('backend_port')!r}"
+            if warning not in plan.warnings:
+                plan.warnings.append(warning)
+            return []
         block = f"""frontend ulim_front
-    bind *:{s['frontend_port']}
+    bind *:{frontend_port}
     default_backend ulim_back
 
 backend ulim_back
-    server local 127.0.0.1:{s['backend_port']}
+    server local 127.0.0.1:{backend_port}
 """
         original = read_text(CONFIG)
         if original.strip():

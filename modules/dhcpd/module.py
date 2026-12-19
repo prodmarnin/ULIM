@@ -92,15 +92,34 @@ class DhcpdModule(BaseModule):
         s = plan.settings
         if "range_start" not in s:
             return []
+        try:
+            network = ipaddress.ip_network(str(s.get("subnet") or ""), strict=False)
+            start = ipaddress.ip_address(str(s.get("range_start") or ""))
+            end = ipaddress.ip_address(str(s.get("range_end") or ""))
+            gateway = ipaddress.ip_address(str(s.get("gateway") or ""))
+            dns = ipaddress.ip_address(str(s.get("dns") or ""))
+        except ValueError:
+            warning = "Недопустимые адреса/подсеть DHCP: конфиг не формируется"
+            if warning not in plan.warnings:
+                plan.warnings.append(warning)
+            return []
+        domain = str(s.get("domain") or "")
+        if (network.version != 4 or start not in network or end not in network
+                or gateway not in network or not domain.isascii() or ".." in domain
+                or any(ch in domain for ch in ' \t\n\r";')):
+            warning = "Параметры DHCP вне подсети или содержат недопустимые символы"
+            if warning not in plan.warnings:
+                plan.warnings.append(warning)
+            return []
         content = HEADER + f"""default-lease-time 600;
 max-lease-time 7200;
 authoritative;
 
-subnet {s['subnet'].split('/')[0]} netmask {s['netmask']} {{
-    range {s['range_start']} {s['range_end']};
-    option routers {s['gateway']};
-    option domain-name-servers {s['dns']};
-    option domain-name "{s['domain']}";
+subnet {network.network_address} netmask {network.netmask} {{
+    range {start} {end};
+    option routers {gateway};
+    option domain-name-servers {dns};
+    option domain-name "{domain}";
 }}
 """
         return [FileChange(path=CONFIG, content=content, reason="конфигурация dhcpd")]

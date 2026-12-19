@@ -49,6 +49,21 @@ class Fail2banModule(BaseModule):
         s = plan.settings
         if "ssh_port" not in s:
             return []
+        try:
+            ssh_port = int(s.get("ssh_port"))
+        except (TypeError, ValueError):
+            ssh_port = 0
+        if not 1 <= ssh_port <= 65535:
+            warning = f"Недопустимый порт SSH для fail2ban {s.get('ssh_port')!r}"
+            if warning not in plan.warnings:
+                plan.warnings.append(warning)
+            return []
+        backend = str(s.get("backend") or "").strip()
+        if backend not in ("", "auto", "systemd", "pyinotify", "polling", "gamin"):
+            warning = f"Недопустимый backend fail2ban {backend!r}"
+            if warning not in plan.warnings:
+                plan.warnings.append(warning)
+            return []
         content = HEADER + f"""[DEFAULT]
 bantime  = 600
 findtime = 600
@@ -56,8 +71,8 @@ maxretry = 3
 
 [sshd]
 enabled = true
-port    = {s['ssh_port']}
-""" + ("backend = " + s["backend"] + "\n" if s.get("backend") else "")
+port    = {ssh_port}
+""" + ("backend = " + backend + "\n" if backend else "")
         return [FileChange(path=CONFIG, content=content, reason="jail sshd для fail2ban")]
 
     def validate_static(self, files: list[FileChange]) -> list[CheckResult]:
@@ -75,8 +90,7 @@ port    = {s['ssh_port']}
         binary = self.tool("fail2ban-client")
         if binary:
             out = self.run([binary, "status", "sshd"])
-            results.append(CheckResult(
-                "jail sshd", out.returncode == 0,
-                (out.stdout or out.stderr).strip().splitlines()[0] if (out.stdout or out.stderr) else "",
-            ))
+            detail = (out.stdout or out.stderr).strip()
+            first = detail.splitlines()[0] if detail else ""
+            results.append(CheckResult("jail sshd", out.returncode == 0, first))
         return results

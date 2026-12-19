@@ -8,12 +8,15 @@
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from core.topology import Conflict
 from modules.base import BaseModule, CheckResult, CommandAction, FileChange, ModulePlan
 
 HEADER = "# Управляется ULIM (linux-infra-manager). Не редактировать вручную.\n"
+NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+ALLOWED_ROOTS = ("/var/www/", "/usr/share/httpd/", "/srv/www/", "/srv/")
 
 
 class HttpdModule(BaseModule):
@@ -38,7 +41,7 @@ class HttpdModule(BaseModule):
     def conf_path(self) -> str:
         return self.config_paths[0]
 
-    def prepare_apply(self, plan: ModulePlan) -> list[FileChange]:
+    def _detect_layout(self) -> None:
         # юнит и каталог конфигов появляются только после установки пакета
         # (ALT: пакет apache2, юнит httpd2.service)
         self.service = self.detect_service("httpd", "httpd2", "apache2")
@@ -46,7 +49,40 @@ class HttpdModule(BaseModule):
             self.config_paths = ["/etc/apache2/conf-available/ulim.conf"]
         else:
             self.config_paths = ["/etc/httpd/conf.d/ulim-httpd.conf"]
+
+    def _sync_commands(self, plan: ModulePlan) -> None:
+        commands: list[CommandAction] = []
+        if self.service == "apache2":
+            commands.append(CommandAction(
+                "включить конфигурацию Apache", ["a2enconf", "ulim"],
+                rollback_argv=["a2disconf", "ulim"],
+            ))
+        app_dir = str(plan.settings.get("app_dir") or "").strip()
+        root = str(plan.settings.get("root") or "/var/www/html").strip()
+        if app_dir:
+            if (not app_dir.startswith("/") or "\n" in app_dir or "\r" in app_dir
+                    or ".." in app_dir or not Path(app_dir).is_dir()):
+                warning = f"Недопустимый или отсутствующий app_dir {app_dir!r}: копирование пропущено"
+                if warning not in plan.warnings:
+                    plan.warnings.append(warning)
+            elif root.startswith("/"):
+                commands.append(CommandAction(
+                    f"скопировать {app_dir} в {root}",
+                    ["cp", "-a", app_dir.rstrip("/") + "/.", root],
+                ))
+        plan.commands[:] = commands
+
+    def prepare_apply(self, plan: ModulePlan) -> list[FileChange]:
+        self._detect_layout()
+        self._sync_commands(plan)
         return super().prepare_apply(plan)
+
+    def reconfigure(self, plan: ModulePlan) -> list[FileChange]:
+        self._detect_layout()
+        self._sync_commands(plan)
+        files = self.render(plan)
+        plan.files = files
+        return files
 
     def analyze(self, view) -> ModulePlan:  # noqa: ANN001
         plan = ModulePlan(self.id, self.title)
@@ -65,12 +101,8 @@ class HttpdModule(BaseModule):
         plan.settings["root"] = root
         plan.settings.setdefault("app_dir", "")
         plan.notes.append(f"Сайт: http://{plan.settings['server_name']}/ (root {root})")
-        if self.service == "apache2":
-            plan.commands.append(CommandAction(
-                "включить конфигурацию Apache", ["a2enconf", "ulim"],
-                rollback_argv=["a2disconf", "ulim"],
-            ))
         plan.service_actions = ["enable", "restart"]
+        self._sync_commands(plan)
         return plan
 
     def render(self, plan: ModulePlan) -> list[FileChange]:
@@ -83,10 +115,21 @@ class HttpdModule(BaseModule):
             port = 80
         if not 1 <= port <= 65535:
             port = 80
+        server_name = str(s.get("server_name") or "localhost").strip()
+        if not NAME_RE.match(server_name):
+            plan.warnings.append(f"Недопустимый server_name {server_name!r}: конфиг Apache не формируется")
+            return []
+        root = str(s.get("root") or "/var/www/html").strip()
+        if (not root.startswith(ALLOWED_ROOTS) or "\n" in root or "\r" in root
+                or ".." in root or " " in root):
+            plan.warnings.append(
+                f"Недопустимый DocumentRoot {root!r}: разрешены только {', '.join(ALLOWED_ROOTS)}"
+            )
+            return []
         content = HEADER + f"""<VirtualHost *:{port}>
-    ServerName {s['server_name']}
-    DocumentRoot {s['root']}
-    <Directory {s['root']}>
+    ServerName {server_name}
+    DocumentRoot {root}
+    <Directory {root}>
         Require all granted
         AllowOverride None
     </Directory>
@@ -95,18 +138,6 @@ class HttpdModule(BaseModule):
 </VirtualHost>
 """
         return [FileChange(path=self.conf_path, content=content, reason="виртуальный хост Apache")]
-
-    def prepare_apply(self, plan: ModulePlan) -> list[FileChange]:
-        files = super().prepare_apply(plan)
-        app_dir = str(plan.settings.get("app_dir") or "")
-        root = str(plan.settings.get("root") or "/var/www/html")
-        if app_dir:
-            # каталог веб-приложения из Additional.iso копируется в DocumentRoot
-            plan.commands.append(CommandAction(
-                f"скопировать {app_dir} в {root}",
-                ["cp", "-a", app_dir.rstrip("/") + "/.", root],
-            ))
-        return files
 
     def validate_static(self, files: list[FileChange]) -> list[CheckResult]:
         binary = self.tool("httpd") or self.tool("apache2ctl") or self.tool("apachectl")

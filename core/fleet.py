@@ -201,6 +201,7 @@ def fleet_issues(scans: list[HostScan]) -> list[FleetIssue]:
     issues: list[FleetIssue] = []
     seen_ips: dict[str, str] = {}
     subnet_prefixes: dict[str, dict[int, list[str]]] = {}
+    observed_networks: list[tuple[ipaddress.IPv4Network, str]] = []
 
     for scan in scans:
         if not scan.snapshot:
@@ -222,6 +223,7 @@ def fleet_issues(scans: list[HostScan]) -> list[FleetIssue]:
                 subnet_prefixes.setdefault(str(net.network_address), {}).setdefault(
                     net.prefixlen, []
                 ).append(host)
+                observed_networks.append((net, host))
         # шлюз по умолчанию должен быть в подсети того же интерфейса
         for route in scan.snapshot.default_routes():
             if not route.gateway or not route.dev:
@@ -248,6 +250,26 @@ def fleet_issues(scans: list[HostScan]) -> list[FleetIssue]:
             issues.append(FleetIssue(
                 "mask-mismatch", "warning",
                 f"Одна сеть {network} с разными масками: {masks}",
+            ))
+    # Пересекающиеся подсети с разными масками могут иметь разные
+    # network_address (192.168.1.5/24 и 192.168.1.200/25) — ловим их отдельно.
+    reported: set[tuple[str, str, int, int]] = set()
+    for i, (net_a, host_a) in enumerate(observed_networks):
+        for net_b, host_b in observed_networks[i + 1:]:
+            if net_a.prefixlen == net_b.prefixlen or not net_a.overlaps(net_b):
+                continue
+            pair_key = (min(str(net_a), str(net_b)), max(str(net_a), str(net_b)),
+                        min(net_a.prefixlen, net_b.prefixlen),
+                        max(net_a.prefixlen, net_b.prefixlen))
+            if pair_key in reported:
+                continue
+            reported.add(pair_key)
+            a_hosts = sorted({h for n, h in observed_networks if n == net_a})
+            b_hosts = sorted({h for n, h in observed_networks if n == net_b})
+            issues.append(FleetIssue(
+                "mask-mismatch", "warning",
+                f"Пересекаются подсети с разными масками: {net_a} ({', '.join(a_hosts)}) "
+                f"и {net_b} ({', '.join(b_hosts)})",
             ))
     return issues
 
@@ -319,8 +341,10 @@ def deploy_module(
         # они применились бы к чужим интерфейсам и исказили план.
         tar = run(
             ["tar", "-C", str(project_root), "--exclude=.git", "--exclude=__pycache__",
-             "--exclude=*.pyc", "--exclude=conf/*.conf",
+             "--exclude=*.pyc", "--exclude=conf/*.conf*",
              "--exclude=conf/network.json",
+             "--exclude=conf/*.local", "--exclude=conf/*.key", "--exclude=conf/*.pem",
+             "--exclude=.env*", "--exclude=*.local",
              "-czf", str(archive), *PROJECT_FILES],
             timeout=120,
         )

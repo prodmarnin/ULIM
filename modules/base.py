@@ -107,15 +107,34 @@ class FileChange:
     mode: int = 0o644
     reason: str = ""
 
+    # Значения секретов не должны попадать в diff, который показывается
+    # в плане/веб-панели и в логах терминала.
+    _SECRET_LINE_PATTERNS = (
+        (re.compile(r"(?i)(\bPrivateKey\s*=\s*)\S+"), r"\1***"),
+        (re.compile(r"(?i)(\bPresharedKey\s*=\s*)\S+"), r"\1***"),
+        (re.compile(r"(?i)(--adminpass[= ])\S+"), r"\1***"),
+        (re.compile(r"(?i)(IDENTIFIED BY\s+')[^']*(')"), r"\1***\2"),
+        (re.compile(r"(\{SHA\})[A-Za-z0-9+/=]+"), r"\1***"),
+        (re.compile(r"(:\$(?:6|5|y|apr1)\$)[^\s:]+"), r"\1***"),
+        (re.compile(r"(?i)(\bpassword\s*=\s*)\S+"), r"\1***"),
+    )
+
+    @classmethod
+    def _redact_diff_line(cls, line: str) -> str:
+        for pattern, replacement in cls._SECRET_LINE_PATTERNS:
+            line = pattern.sub(replacement, line)
+        return line
+
     def diff(self, old: str | None = None) -> str:
         import difflib
 
         before = (old if old is not None else self._read_old()).splitlines(keepends=True)
         after = self.content.splitlines(keepends=True)
-        return "".join(
+        diff = "".join(
             difflib.unified_diff(before, after, fromfile=f"{self.path} (сейчас)",
                                  tofile=f"{self.path} (будет)", n=2)
         )
+        return "".join(self._redact_diff_line(line) for line in diff.splitlines(keepends=True))
 
     def _read_old(self) -> str:
         try:
@@ -135,6 +154,11 @@ class CommandAction:
     # Дополнительные обратные команды для одного действия. Выполняются сразу
     # после rollback_argv, в указанном порядке.
     rollback_argvs: list[list[str]] = field(default_factory=list)
+    # Секретный ввод через stdin (пароли не попадают в argv и логи).
+    input_text: str | None = None
+    # Отсоединить управляющий терминал: getpass/scanf читают пароль из stdin,
+    # а не из /dev/tty (samba-tool user create).
+    detach_tty: bool = False
 
 
 @dataclass
@@ -334,8 +358,13 @@ class BaseModule:
         if existing:
             # read_text (см. ниже в модуле) не падает на OSError: конфиг с
             # правами 600 под непривилегированным пользователем раньше ронял
-            # `ulim modules` целиком.
-            managed = all("Управляется ULIM" in read_text(p)[:400] for p in existing)
+            # `ulim modules` целиком. Для merge-модулей ищем маркер блока.
+            def _managed(path: str) -> bool:
+                text = read_text(path)
+                return ("Управляется ULIM" in text[:400]
+                        or f"# BEGIN ULIM {self.id}" in text)
+
+            managed = all(_managed(p) for p in existing)
             config_state = "managed" if managed else "present"
         self._status_cache = ModuleStatus(
             installed=installed,

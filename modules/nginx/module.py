@@ -11,11 +11,17 @@ from __future__ import annotations
 import re
 import tempfile
 from pathlib import Path
+from urllib.parse import urlparse
 
 from core.topology import Conflict
 from modules.base import BaseModule, CheckResult, FileChange, ModulePlan, read_text
 
 HEADER = "# Управляется ULIM (linux-infra-manager). Не редактировать вручную.\n"
+HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+AUTH_USER_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+ALLOWED_ROOTS = (
+    "/usr/share/nginx/html", "/var/www/", "/usr/share/nginx/", "/srv/www/", "/srv/",
+)
 
 
 def nginx_include_dir(conf_text: str | None = None, family: str | None = None) -> str:
@@ -130,19 +136,49 @@ class NginxModule(BaseModule):
         s = plan.settings
         if "port" not in s:
             return []
-        extra_names = " ".join(
-            name.strip() for name in str(s.get("server_names", "")).split(",") if name.strip()
-        )
-        server_name = f"{s['server_name']} localhost" + (f" {extra_names}" if extra_names else "")
+        hostname = str(s.get("server_name") or "").strip()
+        if not HOST_RE.match(hostname) or ".." in hostname:
+            plan.warnings.append(f"Недопустимый server_name {hostname!r}: конфиг nginx не формируется")
+            return []
+        extra_names = []
+        for name in str(s.get("server_names", "")).split(","):
+            name = name.strip()
+            if not name:
+                continue
+            if not HOST_RE.match(name) or ".." in name:
+                plan.warnings.append(f"Недопустимое имя в server_names {name!r}: конфиг nginx не формируется")
+                return []
+            extra_names.append(name)
+        server_name = f"{hostname} localhost" + (f" {' '.join(extra_names)}" if extra_names else "")
         proxy = str(s.get("proxy_pass", "")).strip()
+        if proxy:
+            parsed = urlparse(proxy)
+            if (parsed.scheme not in ("http", "https") or not parsed.netloc
+                    or any(ch.isspace() for ch in proxy)
+                    or any(ch in proxy for ch in ("\n", "\r", ";", "{", "}", "'", '"'))):
+                plan.warnings.append(f"Недопустимый proxy_pass {proxy!r}: конфиг nginx не формируется")
+                return []
+        root = str(s.get("root") or "/usr/share/nginx/html").strip()
+        if (not (root.startswith(ALLOWED_ROOTS) or root in ("/srv/www", "/srv"))
+                or "\n" in root or "\r" in root
+                or ".." in root or " " in root):
+            plan.warnings.append(
+                f"Недопустимый root {root!r}: разрешены только {', '.join(ALLOWED_ROOTS)}"
+            )
+            return []
         auth_user = str(s.get("auth_user", "")).strip()
         auth_password = str(s.get("auth_password", ""))
         auth_block = ""
         files: list[FileChange] = []
         if auth_user and auth_password:
+            if not AUTH_USER_RE.match(auth_user):
+                plan.warnings.append(f"Недопустимый auth_user {auth_user!r}: basic auth не включён")
+                return []
             import base64
             import hashlib
 
+            # nginx worker читает файл под своим пользователем: 0644 (не 0600).
+            # Внимание: {SHA} — быстрый SHA-1 без соли; для продакшена лучше bcrypt.
             digest = base64.b64encode(hashlib.sha1(auth_password.encode()).digest()).decode()
             auth_file = "/etc/nginx/.htpasswd-ulim"
             auth_block = (f"    auth_basic \"ULIM\";\n"
@@ -150,9 +186,12 @@ class NginxModule(BaseModule):
             files.append(FileChange(
                 path=auth_file,
                 content=f"{auth_user}:{{SHA}}{digest}\n",
-                mode=0o600,
+                mode=0o644,
                 reason="пароль basic auth для nginx",
             ))
+            note = "Basic auth: файл .htpasswd-ulim 0644 (нужен доступ nginx worker)"
+            if note not in plan.notes:
+                plan.notes.append(note)
         if proxy:
             location = (f"    location / {{\n"
                         f"{auth_block}"
@@ -176,7 +215,7 @@ class NginxModule(BaseModule):
     listen [::]:{port};
     server_name {server_name};
 
-    root {s['root']};
+    root {root};
     index index.html;
 
 {location}

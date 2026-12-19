@@ -536,7 +536,7 @@ class LiveFindingsTest(unittest.TestCase):
         def fake_urlopen(url, timeout=None):  # noqa: ARG001
             raise HTTPError(url, 404, "Not Found", None, None)
 
-        with mock.patch("core.validation_engine.urllib.request.urlopen", side_effect=fake_urlopen):
+        with mock.patch("core.validation_engine._http_open", side_effect=fake_urlopen):
             strict = ValidationEngine().http("http://127.0.0.1:8080/")
             any_status = ValidationEngine().http("http://127.0.0.1:8080/", accept_any=True)
         self.assertFalse(strict.ok)

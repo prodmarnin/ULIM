@@ -31,6 +31,8 @@ class ChangeSet:
     plan: ModulePlan
     files: list[FileChange] = field(default_factory=list)
     commands: list[CommandAction] = field(default_factory=list)
+    # prepare_apply уже выполнялся для предпросмотра плана
+    prepared: bool = False
 
     @property
     def module_id(self) -> str:
@@ -53,6 +55,57 @@ class ChangeSet:
         for conflict in self.plan.conflicts:
             lines.append(f"  ! [{conflict.severity}] {conflict.message}")
         return "\n".join(lines)
+
+
+_PORT_SETTING_PROTO = (("port", "tcp"), ("frontend_port", "tcp"), ("listen_port", "udp"))
+
+
+def effective_ports(module, plan) -> set[tuple[str, int]]:  # noqa: ANN001
+    """Порты модуля с учётом --set port/frontend_port/listen_port и planned_ports."""
+    ports: set[tuple[str, int]] = {(proto, port) for port, proto in module.ports}
+    settings = plan.settings
+    for key, proto in _PORT_SETTING_PROTO:
+        if key not in settings:
+            continue
+        try:
+            value = int(settings[key])
+        except (TypeError, ValueError):
+            continue
+        if 1 <= value <= 65535:
+            # --set заменил порт этого протокола, а не добавил второй
+            ports = {item for item in ports if item[0] != proto}
+            ports.add((proto, value))
+    for item in settings.get("planned_ports") or []:
+        try:
+            proto, port = item
+            value = int(port)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= value <= 65535:
+            ports.add((str(proto), value))
+    return ports
+
+
+def prepare_changeset(cs: ChangeSet) -> ChangeSet:
+    """Безопасно дополнить план результатом prepare_apply для предпросмотра.
+
+    Нужно, чтобы пользователь в плане/подтверждении видел команды и файлы,
+    которые появляются только в prepare_apply (users, sssd, mariadb, ca...).
+    """
+    try:
+        cs_commands_before = list(cs.commands)
+        plan_commands_before = list(cs.plan.commands)
+        files = cs.module.prepare_apply(cs.plan)
+        cs.files = files or []
+        cs.plan.files = cs.files
+        if cs_commands_before == plan_commands_before:
+            cs.commands = cs.plan.commands
+        cs.prepared = True
+    except Exception as exc:  # предпросмотр не должен ронять построение плана
+        warning = f"prepare_apply (предпросмотр): {type(exc).__name__}: {exc}"
+        if warning not in cs.plan.warnings:
+            cs.plan.warnings.append(warning)
+    return cs
 
 
 class ConfigurationEngine:
@@ -79,14 +132,10 @@ class ConfigurationEngine:
             files = module.render(plan)
             plan.files = files
             plan.packages = module.packages_for()
-            for port, proto in module.ports:
+            cs = ChangeSet(module=module, plan=plan, files=files, commands=plan.commands)
+            for proto, port in effective_ports(module, plan):
                 planned_ports[(proto, port)] = module_id
-            listen = plan.settings.get("listen_port")
-            if listen:
-                planned_ports[("udp", int(listen))] = module_id
-            for proto, port in plan.settings.get("planned_ports", []):
-                planned_ports[(str(proto), int(port))] = module_id
-            return ChangeSet(module=module, plan=plan, files=files, commands=plan.commands)
+            return cs
 
         for module_id in ordered:
             changesets[module_id] = plan_module(module_id)
@@ -95,35 +144,16 @@ class ConfigurationEngine:
                 changesets[module_id] = plan_module(module_id)
         result = [changesets[m] for m in ordered]
         self._cross_conflicts(result)
+        for cs in result:
+            prepare_changeset(cs)
         return result
 
     @staticmethod
     def _effective_ports(cs: ChangeSet) -> set[tuple[str, int]]:
-        """Порты модуля с учётом его плана.
+        """Порты модуля с учётом его плана (см. effective_ports)."""
+        from core.configuration_engine import effective_ports
 
-        Помимо статических module.ports учитываются динамические порты из
-        settings: listen_port (wireguard, udp) и planned_ports (sshd,
-        haproxy — список [proto, port]).
-        """
-        ports: set[tuple[str, int]] = {(proto, port) for port, proto in cs.module.ports}
-        settings = cs.plan.settings
-        listen = settings.get("listen_port")
-        if listen is not None:
-            try:
-                listen_port = int(listen)
-            except (TypeError, ValueError):
-                listen_port = 0
-            if 1 <= listen_port <= 65535:
-                ports.add(("udp", listen_port))
-        for item in settings.get("planned_ports") or []:
-            try:
-                proto, port = item
-                value = int(port)
-            except (TypeError, ValueError):
-                continue
-            if 1 <= value <= 65535:
-                ports.add((str(proto), value))
-        return ports
+        return effective_ports(cs.module, cs.plan)
 
     def _cross_conflicts(self, changesets: list[ChangeSet]) -> None:
         """Найти порты, которые два выбранных модуля слушают одновременно."""

@@ -38,7 +38,13 @@ class ModuleManager:
         self.errors = []
         if str(self.modules_dir.parent) not in sys.path:
             sys.path.insert(0, str(self.modules_dir.parent))
-        for entry in sorted(self.modules_dir.iterdir()):
+        try:
+            entries = sorted(self.modules_dir.iterdir())
+        except OSError as exc:
+            self.errors.append(ModuleLoadError(str(self.modules_dir), f"OSError: {exc}"))
+            log.warning("каталог модулей %s недоступен: %s", self.modules_dir, exc)
+            return self.modules
+        for entry in entries:
             if not entry.is_dir() or entry.name.startswith(("_", ".")) or entry.name == "base":
                 continue
             if not (entry / "module.py").is_file():
@@ -51,6 +57,7 @@ class ModuleManager:
                         isinstance(attr, type)
                         and issubclass(attr, BaseModule)
                         and attr is not BaseModule
+                        and getattr(attr, "__module__", "") == mod.__name__
                         and getattr(attr, "id", "base") != "base"
                     ):
                         instance = attr()

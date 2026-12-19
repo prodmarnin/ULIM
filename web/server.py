@@ -447,6 +447,39 @@ pre {
 .gui-form .kv b { color: var(--ink); font-weight: 560; }
 .gui-form .row { margin-top: 2px; }
 .gui-form .row .btn { flex: 1; }
+
+/* ---- панель устройства (стиль Packet Tracer) -------------------- */
+.pt-tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); padding: 8px 10px 0; overflow-x: auto; }
+.pt-tab {
+  border: 0; background: none; padding: 7px 10px; border-bottom: 2px solid transparent;
+  color: var(--muted); font: 12.5px var(--sans); cursor: pointer; white-space: nowrap;
+}
+.pt-tab:hover { color: var(--ink); }
+.pt-tab.active { color: var(--ink); border-bottom-color: var(--accent); font-weight: 560; }
+.pt-body { display: grid; grid-template-columns: 172px minmax(0, 1fr); min-height: 320px; }
+.pt-tree {
+  border-right: 1px solid var(--line); padding: 10px 8px; display: grid; gap: 2px;
+  align-content: start; background: var(--surface-2);
+}
+.pt-tree-head { font: 10.5px var(--mono); color: var(--faint); padding: 9px 8px 3px; letter-spacing: .03em; }
+.pt-tree button {
+  text-align: left; border: 0; background: none; padding: 5px 8px; border-radius: 5px;
+  color: var(--muted); font: 12px var(--sans); cursor: pointer;
+}
+.pt-tree button:hover { background: var(--surface); color: var(--ink); }
+.pt-tree button.active { background: var(--accent-tint); color: var(--accent); font-weight: 560; }
+.pt-props { padding: 14px 16px; display: grid; gap: 10px; align-content: start; overflow-wrap: anywhere; }
+.pt-group-title { font: 600 13px var(--sans); padding-bottom: 6px; border-bottom: 1px solid var(--line); margin-bottom: 2px; }
+.pt-row { display: flex; justify-content: space-between; gap: 10px; font-size: 12.5px; color: var(--muted); padding: 3px 0; align-items: center; }
+.pt-row b, .pt-row .mono { color: var(--ink); }
+.pt-fieldset { border: 1px solid var(--line); border-radius: 7px; padding: 10px 12px; margin: 4px 0 0; display: grid; gap: 8px; }
+.pt-fieldset legend { font-size: 11.5px; color: var(--muted); padding: 0 5px; }
+.pt-fieldset label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
+@media (max-width: 700px) {
+  .pt-body { grid-template-columns: 1fr; }
+  .pt-tree { border-right: 0; border-bottom: 1px solid var(--line); grid-auto-flow: column; overflow-x: auto; }
+  .pt-tree-head { display: none; }
+}
 @media (max-width: 1000px) { .gui-shell { grid-template-columns: 1fr; } .gui-config { position: static; } }
 
 /* ---- тосты ------------------------------------------------------ */
@@ -1728,37 +1761,152 @@ const EXAM_TASKS = [
   ]},
 ];
 
+let guiTab = "config";
+let guiNode = "global";
+
 function renderGuiDetail(machine) {
   $("gui-empty").hidden = true;
   const box = $("gui-detail");
   box.hidden = false;
+  const tabs = machine.kind === "local"
+    ? [["config", "Конфигурация"], ["services", "Службы"], ["exam", "Задания КОД"], ["terminal", "Терминал"]]
+    : [["config", "Конфигурация"]];
+  box.innerHTML = `<div class="pt-tabs" role="tablist">
+      ${tabs.map(([id, title]) => `<button class="pt-tab${guiTab === id ? " active" : ""}" type="button" role="tab"
+        aria-selected="${guiTab === id}" data-tab="${id}">${title}</button>`).join("")}
+    </div><div id="gui-tab-content"></div>`;
+  box.querySelectorAll(".pt-tab").forEach(btn => btn.addEventListener("click", () => {
+    guiTab = btn.dataset.tab;
+    renderGuiDetail(machine);
+  }));
+  if (!tabs.some(([id]) => id === guiTab)) guiTab = "config";
+  renderGuiTab(machine);
+}
+function renderGuiTab(machine) {
+  const content = $("gui-tab-content");
+  if (guiTab === "config") renderConfigTab(machine, content);
+  else if (guiTab === "services") renderServicesTab(content);
+  else if (guiTab === "exam") renderExamTab(content);
+  else if (guiTab === "terminal") renderTerminalTab(content);
+}
+function renderConfigTab(machine, content) {
   if (machine.kind === "remote") {
-    box.innerHTML = `<div class="gui-form"><h2>${esc(machine.name)}</h2>
-      <p class="sub">${esc(machine.user + "@" + machine.host + ":" + machine.port)}</p>
-      <label>Настройка<select id="gui-menu" class="field">
-        <option value="probe">Проверить доступность (SSH)</option>
-        <option value="copy">Скопировать адрес</option>
-      </select></label>
-      <div class="row"><button class="btn accent" type="button" id="gui-run">Выполнить</button></div>
-      <p class="sub">Полная настройка выполняется на самой машине через ULIM/терминал.</p></div>`;
-    $("gui-run").addEventListener("click", () => runRemoteGui(machine, $("gui-menu").value));
+    content.innerHTML = `<div class="pt-props">
+      <div class="pt-group-title">${esc(machine.name)}</div>
+      <div class="pt-row"><span>Адрес</span><span class="mono">${esc(machine.host + ":" + machine.port)}</span></div>
+      <div class="pt-row"><span>Пользователь</span><span class="mono">${esc(machine.user)}</span></div>
+      <div class="pt-row"><span>Вход</span><span>${esc(machine.detail)}</span></div>
+      <div class="row"><button class="btn accent" type="button" id="pt-probe">Проверить SSH</button>
+        <button class="btn" type="button" id="pt-copy">Скопировать адрес</button></div></div>`;
+    $("pt-probe").addEventListener("click", () => runRemoteGui(machine, "probe"));
+    $("pt-copy").addEventListener("click", () => runRemoteGui(machine, "copy"));
     return;
   }
-  const options = EXAM_TASKS.map((group, gi) =>
-    `<optgroup label="${esc(group.g)}">` +
-    group.items.map((item, ii) =>
-      `<option value="${gi}:${ii}">${esc(item.t)}</option>`).join("") +
-    "</optgroup>").join("");
-  box.innerHTML = `<div class="gui-form"><h2>${esc(machine.name)}</h2>
-    <p class="sub">Локальный узел · ${esc(machine.detail || "")}</p>
+  const d = guiState.status || {};
+  const ifaces = d.interfaces || [];
+  const overrides = (guiState.net && guiState.net.overrides) || {};
+  if (guiNode !== "global" && !ifaces.some((_i, idx) => guiNode === "if:" + idx)) guiNode = "global";
+  content.innerHTML = `<div class="pt-body">
+    <div class="pt-tree" role="tree">
+      <div class="pt-tree-head">ГЛОБАЛЬНО</div>
+      <button type="button" data-node="global" class="${guiNode === "global" ? "active" : ""}">Настройки узла</button>
+      <div class="pt-tree-head">ИНТЕРФЕЙСЫ</div>
+      ${ifaces.map((iface, idx) => `<button type="button" data-node="if:${idx}"
+        class="${guiNode === "if:" + idx ? "active" : ""}">${esc(iface.name)}</button>`).join("")}
+    </div>
+    <div class="pt-props" id="pt-props"></div>
+  </div>`;
+  content.querySelectorAll("[data-node]").forEach(btn => btn.addEventListener("click", () => {
+    guiNode = btn.dataset.node;
+    renderConfigTab(machine, content);
+  }));
+  const props = $("pt-props");
+  if (guiNode === "global") {
+    props.innerHTML = `<div class="pt-group-title">${esc(d.host || machine.name)}</div>
+      <div class="pt-row"><span>Операционная система</span><span>${esc(d.os || machine.detail || "")}</span></div>
+      <div class="pt-row"><span>Шлюз по умолчанию</span><span class="mono">${esc((d.gateways || [])[0] || "нет")}</span></div>
+      <div class="pt-row"><span>Конфликты топологии</span><span>${Number(d.conflicts || 0)}</span></div>
+      <div class="pt-row"><span>Версия ULIM</span><span class="mono">${esc(d.version || "")}</span></div>
+      <div class="pt-row"><span>Интерфейсов</span><span>${ifaces.length}</span></div>
+      <div class="row"><button class="btn" type="button" id="pt-overview">Открыть обзор</button></div>`;
+    $("pt-overview").addEventListener("click", () => { location.hash = "#overview"; });
+    return;
+  }
+  const idx = Number(guiNode.split(":")[1]);
+  const iface = ifaces[idx];
+  const override = overrides[iface.name] || "";
+  const stateClass = iface.state === "UP" ? "ok" : "dim";
+  props.innerHTML = `<div class="pt-group-title">${esc(iface.name)}</div>
+    <div class="pt-row"><span>Port Status</span><span class="badge ${stateClass}"><span class="dot"></span>${esc(iface.state || "unknown")}</span></div>
+    <div class="pt-row"><span>Тип</span><span>${esc(iface.kind || "unknown")}</span></div>
+    <div class="pt-row"><span>MAC Address</span><span class="mono">${esc(iface.mac || "—")}</span></div>
+    <div class="pt-row"><span>MTU</span><span class="mono">${iface.mtu || "—"}</span></div>
+    <div class="pt-row"><span>Speed</span><span class="mono">${esc(iface.speed || "—")}</span></div>
+    <fieldset class="pt-fieldset"><legend>IP Configuration</legend>
+      <div class="pt-row"><span>DHCP</span><b>${iface.dhcp ? "да" : "нет"}</b></div>
+      <div class="pt-row"><span>IPv4 Address</span><span class="mono">${esc((iface.addresses || []).join(", ") || "нет")}</span></div>
+      <label>Заданная сеть (override)
+        <input id="pt-cidr" class="field mono" placeholder="192.168.100.1/24" value="${esc(override)}">
+      </label>
+      <div class="row"><button class="btn accent" type="button" id="pt-set">Задать</button>
+        <button class="btn" type="button" id="pt-clear">Сбросить</button></div>
+      <p class="sub">Запись в conf/network.json: модули строят план по этой сети; сам интерфейс в системе не меняется.</p>
+    </fieldset>`;
+  $("pt-set").addEventListener("click", () => guiSetNetwork(iface.name, $("pt-cidr").value.trim()));
+  $("pt-clear").addEventListener("click", () => guiSetNetwork(iface.name, ""));
+}
+async function guiSetNetwork(iface, cidr) {
+  if (!cidr && !iface) { toast("Выберите интерфейс", "warn"); return; }
+  const d = await api("/api/network", {method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({iface, cidr})});
+  toast(d.error || (cidr ? "Сохранено: " + iface + " = " + cidr : "Сброшено: " + iface), d.error ? "err" : "ok");
+  loadNet(); loadGui(); load();
+}
+function renderServicesTab(content) {
+  const d = guiState.status || {};
+  const mods = d.modules || [];
+  const allow = !!d.allow_apply;
+  content.innerHTML = `<div class="pt-props">
+    <label>Модуль<select id="gui-module" class="field">
+      ${mods.map(m => `<option value="${esc(m.id)}">${esc(m.id)} · ${esc(m.state)}</option>`).join("")}
+    </select></label>
+    <label>Действие<select id="gui-svc-action" class="field">
+      <option value="plan">Показать план</option>
+      ${allow ? '<option value="apply">Применить</option>' : ""}
+      <option value="start">Запустить службу</option>
+      <option value="restart">Перезапустить службу</option>
+      <option value="stop">Остановить службу</option>
+    </select></label>
+    <div class="row"><button class="btn accent" type="button" id="gui-svc-run">Выполнить</button></div>
+    ${allow ? "" : '<p class="sub">Изменения доступны при запуске с --allow-apply.</p>'}
+  </div>`;
+  $("gui-svc-run").addEventListener("click", async () => {
+    const id = $("gui-module").value;
+    const action = $("gui-svc-action").value;
+    if (action === "plan") { plan(id); return; }
+    if (action === "apply") { await apply(id); renderGuiDetail(guiState.machines.find(m => m.id === "local")); return; }
+    await svc(id, action);
+  });
+}
+function renderExamTab(content) {
+  content.innerHTML = `<div class="pt-props">
     <label>Модуль КОД<select id="gui-exam-group" class="field">
       ${EXAM_TASKS.map((group, gi) => `<option value="${gi}">${esc(group.g)}</option>`).join("")}
     </select></label>
     <label>Задание<select id="gui-task" class="field"></select></label>
-    <div id="gui-task-panel"></div></div>`;
+    <div id="gui-task-panel"></div>
+  </div>`;
   $("gui-exam-group").addEventListener("change", renderTaskSelects);
   $("gui-task").addEventListener("change", renderTaskPanel);
   renderTaskSelects();
+}
+function renderTerminalTab(content) {
+  content.innerHTML = `<div class="pt-props">
+    <p class="sub">Интерактивный shell на этом узле (вкладка «Терминал» в левом меню).</p>
+    <div class="row"><button class="btn accent" type="button" id="pt-term">Открыть терминал</button></div>
+    <p class="sub">Клавиши: <b>?</b> — подсказка по разделам, <b>/</b> — поиск по модулям, <b>Esc</b> — закрыть панель.</p>
+  </div>`;
+  $("pt-term").addEventListener("click", termOpen);
 }
 function renderTaskSelects() {
   const groupIndex = Number($("gui-exam-group").value) || 0;
@@ -1826,10 +1974,7 @@ async function runNetworkGui() {
   const action = $("gui-iface-action").value;
   const cidr = action === "clear" ? "" : $("gui-cidr").value.trim();
   if (action === "addr" && !cidr) { toast("Введите адрес с маской", "warn"); return; }
-  const d = await api("/api/network", {method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({iface, cidr})});
-  toast(d.error || (cidr ? "Сохранено: " + iface + " = " + cidr : "Сброшено: " + iface), d.error ? "err" : "ok");
-  loadNet(); loadGui(); load();
+  await guiSetNetwork(iface, cidr);
 }
 async function runRemoteGui(machine, kind) {
   if (kind === "copy") {
@@ -1924,7 +2069,12 @@ def status_payload() -> dict:
         "interfaces": [
             {
                 "name": iface.name,
+                "kind": iface.kind,
                 "state": iface.state,
+                "mac": iface.mac,
+                "mtu": iface.mtu,
+                "speed": iface.speed,
+                "dhcp": iface.dhcp,
                 "addresses": [a.cidr for a in iface.ipv4() if a.scope == "global"],
             }
             for iface in sorted(snapshot.interfaces.values(), key=lambda item: item.name)

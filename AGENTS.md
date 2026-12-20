@@ -28,5 +28,7 @@
     `graphify query "..."`, `graphify def NAME`, `graphify callers NAME`,
     `graphify explain "..."`; обзор — `graphify-out/GRAPH_REPORT.md`,
     вики — `graphify-out/wiki/index.md`, интерактивный граф —
-    `graphify-out/graph.html`. После правок кода обновляй граф:
-    `graphify update .` (только AST, без LLM).
+    `graphify-out/graph.html`; 3D-сфера — `graphify-out/graph-sphere.html`
+    (пересборка: `python3 scripts/graph-sphere.py`), Obsidian-хранилище —
+    `graphify-out/obsidian/` (`graphify export obsidian`). После правок кода
+    обновляй граф: `graphify update .` (только AST, без LLM).

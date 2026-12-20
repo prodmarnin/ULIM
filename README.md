@@ -340,7 +340,7 @@ ui/                          интерфейсы: curses TUI, текстовы�
 web/                         веб-интерфейс (stdlib http.server)
 assets/logo.svg              логотип ULIM (собака на синей плитке)
 conf/                        примеры inventory/proxmox, network.json
-scripts/                     live-test.sh, test-matrix.sh
+scripts/                     live-test.sh, test-matrix.sh, graph-sphere.py
 tests/                       unittest
 docs/architecture.md         архитектура и модель данных
 docs/screenshots/            скриншоты веб-панели для README

@@ -23,3 +23,10 @@
 10. Секреты (ключи WireGuard, пароли узлов) — только в файлах с правами 600,
     не в git и не в логах. `conf/inventory.conf` в .gitignore, в репозитории
     только `conf/inventory.example`.
+11. Граф кодовой базы (Graphify): локальный `graphify-out/` (в git не
+    коммитится). Для вопросов об архитектуре и связях сначала используй граф:
+    `graphify query "..."`, `graphify def NAME`, `graphify callers NAME`,
+    `graphify explain "..."`; обзор — `graphify-out/GRAPH_REPORT.md`,
+    вики — `graphify-out/wiki/index.md`, интерактивный граф —
+    `graphify-out/graph.html`. После правок кода обновляй граф:
+    `graphify update .` (только AST, без LLM).

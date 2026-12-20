@@ -7,3 +7,4 @@ out/
 conf/inventory.conf
 conf/proxmox.conf
 .directory
+graphify-out/
